@@ -6,6 +6,7 @@
 use crate::app::{App, Tab};
 use crate::tools::{RetouchMode, Tool};
 use brightwork_core::retouch::{RetouchKind, RetouchStroke};
+use brightwork_core::shapes::{self, ShapeKind, ShapeStyle};
 use brightwork_core::document::crop_image;
 use crate::strokes::{ActiveStroke, Painter};
 use brightwork_core::paint::{self, Brush, BrushMode, Stroke};
@@ -84,6 +85,7 @@ pub enum Interaction {
     Moving { start: Vec2, original: Arc<RgbaImage>, offset: (i64, i64), shown: (i64, i64) },
     Gradient { from: Vec2, to: Vec2 },
     Transform(Box<crate::freetransform::FreeTransform>),
+    Shape { from: Vec2, to: Vec2 },
 }
 
 fn checker(ctx: &egui::Context) -> egui::TextureId {
@@ -243,6 +245,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     draw_selection(tab, &painter, &ctx);
     draw_interaction(tab, &painter, touch_mode);
     crate::freetransform::draw(tab, &painter, touch_mode);
+    if let Interaction::Shape { from, to } = &tab.interaction {
+        let pts: Vec<Pos2> = shapes::outline(&app.settings.shape, (from.x, from.y), (to.x, to.y), 0.0).into_iter().map(|(x, y)| tab.view.to_screen(vec2(x, y))).collect();
+        if pts.len() >= 2 {
+            let closed = !matches!(app.settings.shape, ShapeKind::Line | ShapeKind::Arrow { .. });
+            let mk = |st: Line| if closed { egui::Shape::closed_line(pts.clone(), st) } else { egui::Shape::line(pts.clone(), st) };
+            painter.add(mk(Line::new(3.0, Color32::from_black_alpha(160))));
+            painter.add(mk(Line::new(1.5, Color32::WHITE)));
+        }
+    }
     if let Some(hover) = response.hover_pos() {
         draw_cursor(app, &painter, hover, &ctx);
     }
@@ -509,6 +520,54 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
                 }
             }
         }
+        Tool::Shape => {
+            let tab = &mut app.tabs[idx];
+            if response.drag_started() {
+                let start = ctx.input(|i| i.pointer.press_origin()).map_or(p, |o| tab.view.to_canvas(o));
+                tab.interaction = Interaction::Shape { from: start, to: p };
+            }
+            let line_like = matches!(app.settings.shape, ShapeKind::Line | ShapeKind::Arrow { .. });
+            let tab = &mut app.tabs[idx];
+            if let Interaction::Shape { from, to } = &mut tab.interaction {
+                *to = p;
+                if ctx.input(|i| i.modifiers.shift) {
+                    let d = *to - *from;
+                    if line_like {
+                        let a = (d.y.atan2(d.x) / std::f32::consts::FRAC_PI_4).round() * std::f32::consts::FRAC_PI_4;
+                        *to = *from + vec2(a.cos(), a.sin()) * d.length();
+                    } else {
+                        // square / circle
+                        let m = d.x.abs().max(d.y.abs());
+                        *to = *from + vec2(m.copysign(d.x), m.copysign(d.y));
+                    }
+                }
+            }
+            if response.drag_stopped() {
+                if let Interaction::Shape { from, to } = std::mem::replace(&mut tab.interaction, Interaction::None) {
+                    if (to - from).length() < 2.0 {
+                        return;
+                    }
+                    let st = &app.settings;
+                    let style = ShapeStyle {
+                        fill: (st.shape_fill || line_like && !st.shape_stroke).then_some(primary),
+                        stroke: st.shape_stroke.then_some((if line_like && !st.shape_fill { primary } else { secondary_color }, st.shape_stroke_width)),
+                    };
+                    let style = if line_like { ShapeStyle { fill: None, stroke: Some((primary, st.shape_stroke_width)) } } else { style };
+                    if style.fill.is_none() && style.stroke.is_none() {
+                        app.error("Turn on Fill or Outline for the shape.");
+                        return;
+                    }
+                    let kind = st.shape.clone();
+                    let name = shape_name(&kind);
+                    app.edit("Shape", |d| {
+                        let mut img = RgbaImage::new(d.width, d.height);
+                        shapes::draw(&mut img, &kind, (from.x, from.y), (to.x, to.y), 0.0, &style);
+                        d.add_layer(brightwork_core::Layer::new(name, img));
+                        Ok(true)
+                    });
+                }
+            }
+        }
         Tool::Move => {
             let tab = &mut app.tabs[idx];
             if response.drag_started() {
@@ -548,6 +607,18 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
             }
         }
         Tool::Hand => {}
+    }
+}
+
+fn shape_name(k: &ShapeKind) -> &'static str {
+    match k {
+        ShapeKind::Rectangle => "Rectangle",
+        ShapeKind::RoundedRectangle { .. } => "Rounded rectangle",
+        ShapeKind::Ellipse => "Ellipse",
+        ShapeKind::Line => "Line",
+        ShapeKind::Arrow { .. } => "Arrow",
+        ShapeKind::Polygon { .. } => "Polygon",
+        ShapeKind::Star { .. } => "Star",
     }
 }
 
@@ -769,6 +840,10 @@ fn draw_interaction(tab: &Tab, painter: &egui::Painter, touch: bool) {
                     painter.circle(pos2(x, y), hs / 2.0, Color32::WHITE, Line::new(1.0, Color32::BLACK));
                 }
             }
+        }
+        Interaction::Shape { from, to } => {
+            // the shape kind isn't known here; the outline is drawn by draw_shape_preview
+            let _ = (from, to);
         }
         Interaction::Gradient { from, to } => {
             let (a, b) = (view.to_screen(*from), view.to_screen(*to));

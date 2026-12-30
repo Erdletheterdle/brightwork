@@ -112,7 +112,10 @@ impl ActiveStroke {
             }
             None => self.painter.to(layer.pixels_mut(), x, y, pressure),
         };
-        tab.display.invalidate(r);
+        // a layer style (shadow, glow) reaches beyond the painted pixels
+        let reach = if layer.has_effects() { brightwork_core::effects::reach(&layer.effects) } else { 0 };
+        let bounds = tab.doc.bounds();
+        tab.display.invalidate(r.grow(reach).intersect(&bounds));
     }
 
     /// Pen up: let the painter finish (spot healing works here), then record undo.

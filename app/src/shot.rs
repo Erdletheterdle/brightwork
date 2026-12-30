@@ -92,6 +92,39 @@ impl App {
                     }
                     "apply" => self.apply_free_transform(),
                     "caf" => self.content_aware_fill(ctx),
+                    "star" => {
+                        use brightwork_core::shapes::{draw, ShapeKind, ShapeStyle};
+                        self.edit("Shape", |d| {
+                            let (w, h) = (d.width as f32, d.height as f32);
+                            let mut img = image::RgbaImage::new(d.width, d.height);
+                            draw(&mut img, &ShapeKind::Star { points: 5, inner: 0.45 }, (w * 0.3, h * 0.25), (w * 0.7, h * 0.7), 0.0, &ShapeStyle { fill: Some([250, 200, 40, 255]), stroke: None });
+                            d.add_layer(brightwork_core::Layer::new("Star", img));
+                            Ok(true)
+                        });
+                    }
+                    "style" => {
+                        self.open_layer_style();
+                        if let Some(crate::dialogs::Dialog::LayerStyle { entries, layer_id, .. }) = &mut self.dialog {
+                            entries[0].enabled = true;
+                            if let brightwork_core::effects::LayerEffect::DropShadow { distance, size, .. } = &mut entries[0].effect {
+                                *distance = 40.0;
+                                *size = 30.0;
+                            }
+                            entries[4].enabled = true;
+                            if let brightwork_core::effects::LayerEffect::Stroke { width, color, .. } = &mut entries[4].effect {
+                                *width = 14.0;
+                                *color = [255, 255, 255, 255];
+                            }
+                            let fx: Vec<_> = entries.iter().filter(|e| e.enabled).cloned().collect();
+                            let id = *layer_id;
+                            if let Some(t) = self.tabs.get_mut(self.current) {
+                                if let Some(l) = t.doc.layers.iter_mut().find(|l| l.id == id) {
+                                    l.effects = fx;
+                                }
+                                t.refresh();
+                            }
+                        }
+                    }
                     "deselect" => self.deselect(),
                     "smallsel" => {
                         if let Some(t) = self.tab_mut() {

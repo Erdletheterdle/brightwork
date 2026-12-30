@@ -179,6 +179,8 @@ struct ProjectLayer {
     adjustment: Option<crate::adjust::Adjustment>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     clip: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    effects: Vec<crate::effects::EffectEntry>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -224,6 +226,7 @@ pub fn save_project(doc: &Document, path: &Path) -> Result<(), IoError> {
                 mask_enabled: l.mask_enabled,
                 adjustment: l.adjustment.clone(),
                 clip: l.clip,
+                effects: l.effects.clone(),
             })
             .collect(),
         has_selection: doc.selection.is_some(),
@@ -302,6 +305,7 @@ pub fn open_project(path: &Path) -> Result<Document, IoError> {
             }
         };
         layer.clip = pl.clip;
+        layer.effects = pl.effects.clone();
         layer.opacity = pl.opacity.clamp(0.0, 1.0);
         layer.blend = pl.blend;
         layer.visible = pl.visible;

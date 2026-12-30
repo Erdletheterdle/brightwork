@@ -169,7 +169,21 @@ pub fn render(pixels: &RgbaImage, effects: &[EffectEntry]) -> RgbaImage {
     let mut below: Vec<Layer> = Vec::new();
     let mut tint: Vec<Layer> = Vec::new();
     let mut over: Vec<Layer> = Vec::new();
-    let stroke = |c: [u8; 4], wd: f32, p: StrokePosition| (Some(stroke_coverage(&alpha, width(wd), p).0), c, 1.0);
+    // Strokes follow the 50% alpha edge. An outside stroke also fills under the layer's
+    // half-opaque fringe (no see-through seam); an inside one also covers the faint fringe
+    // (clipped by alpha later anyway).
+    let stroke = |c: [u8; 4], wd: f32, p: StrokePosition| {
+        let mut m = stroke_coverage(&alpha, width(wd), p).0;
+        if p != StrokePosition::Centre && width(wd) > 0.0 {
+            let outside = p == StrokePosition::Outside;
+            m.par_iter_mut().zip(alpha.as_raw().par_iter()).for_each(|(v, &a)| {
+                if a > 0 && (a >= 128) == outside {
+                    *v = 255;
+                }
+            });
+        }
+        (Some(m), c, 1.0)
+    };
 
     for e in &on {
         if let LayerEffect::DropShadow { color, opacity: o, angle_deg, distance: d, size: s, spread: sp } = e {
@@ -392,6 +406,7 @@ mod tests {
         let fx: Vec<EffectEntry> = vec![
             LayerEffect::DropShadow { color: BLACK, opacity: 1.0, angle_deg: 33.0, distance: 17.0, size: 12.0, spread: 50.0 },
             LayerEffect::OuterGlow { color: [255, 255, 255, 255], opacity: 1.0, size: 25.0, spread: 90.0 },
+            LayerEffect::OuterGlow { color: [255, 255, 255, 255], opacity: 1.0, size: 70.0, spread: 0.0 },
             LayerEffect::Stroke { color: BLACK, width: 9.0, position: StrokePosition::Outside },
             LayerEffect::Stroke { color: BLACK, width: 30.0, position: StrokePosition::Centre },
             LayerEffect::InnerShadow { color: BLACK, opacity: 1.0, angle_deg: 0.0, distance: 50.0, size: 40.0, spread: 30.0 },
@@ -412,7 +427,32 @@ mod tests {
                 }
             }
         }
-        assert_eq!(reach(&fx), 31);
+        assert_eq!(reach(&fx), 72);
+    }
+
+    #[test]
+    fn strokes_have_no_seam_on_soft_edges() {
+        // Anti-aliased disc of radius 20.
+        let img = RgbaImage::from_fn(80, 80, |x, y| {
+            let d = ((x as f32 + 0.5 - 40.0).powi(2) + (y as f32 + 0.5 - 40.0).powi(2)).sqrt();
+            Rgba([0, 0, 255, ((20.5 - d).clamp(0.0, 1.0) * 255.0).round() as u8])
+        });
+        let out = render(&img, &one(LayerEffect::Stroke { color: [255, 0, 0, 255], width: 4.0, position: StrokePosition::Outside }));
+        // Along several rays from the centre the result stays opaque until past the stroke.
+        for k in 0..16 {
+            let a = k as f32 * std::f32::consts::TAU / 16.0;
+            for r in 0..23 {
+                let (x, y) = (40.0 + a.cos() * r as f32, 40.0 + a.sin() * r as f32);
+                assert_eq!(out.get_pixel(x as u32, y as u32).0[3], 255, "ray {k} r {r}");
+            }
+        }
+        let out = render(&img, &one(LayerEffect::Stroke { color: [255, 0, 0, 255], width: 3.0, position: StrokePosition::Inside }));
+        for (o, i) in out.pixels().zip(img.pixels()) {
+            assert_eq!(o.0[3], i.0[3]);
+            if i.0[3] > 0 && i.0[3] < 255 {
+                assert_eq!(o.0[..3], [255, 0, 0], "fringe takes the inside stroke colour");
+            }
+        }
     }
 
     #[test]
@@ -450,15 +490,19 @@ mod tests {
     fn effects_timing() {
         let (w, h) = (6000u32, 4000u32);
         let img = RgbaImage::from_fn(w, h, |x, y| {
-            let inside = (x as i64 - 3000).pow(2) * 4 + (y as i64 - 2000).pow(2) * 9 < 2_500_000_000;
+            let inside = (x as i64 - 3000).pow(2) * 4 + (y as i64 - 2000).pow(2) * 9 < 25_000_000;
             if inside { Rgba([200, 120, 40, 255]) } else { Rgba([0; 4]) }
         });
+        assert_eq!(img.get_pixel(3000, 2000).0[3], 255);
+        assert_eq!(img.get_pixel(100, 100).0[3], 0);
         let fx = one(LayerEffect::DropShadow { color: BLACK, opacity: 0.75, angle_deg: 120.0, distance: 20.0, size: 30.0, spread: 10.0 });
         for _ in 0..3 {
             let t = std::time::Instant::now();
             let out = render(&img, &fx);
             eprintln!("drop shadow on {w}x{h}: {:?}", t.elapsed());
             assert_eq!(out.dimensions(), (w, h));
+            // Shadow falls down-right of the ellipse's bottom edge (y ≈ 2833).
+            assert!(out.get_pixel(3010, 2845).0[3] > 100, "{:?}", out.get_pixel(3010, 2845));
         }
         let fx = one(LayerEffect::DropShadow { color: BLACK, opacity: 0.75, angle_deg: 120.0, distance: 20.0, size: 30.0, spread: 0.0 });
         let t = std::time::Instant::now();

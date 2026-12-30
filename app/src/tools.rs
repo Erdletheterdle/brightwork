@@ -21,12 +21,13 @@ pub enum Tool {
     Retouch,
     Fill,
     Gradient,
+    Shape,
     Eyedropper,
     Text,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 16] = [
+    pub const ALL: [Tool; 17] = [
         Tool::Hand,
         Tool::Move,
         Tool::RectSelect,
@@ -41,6 +42,7 @@ impl Tool {
         Tool::Retouch,
         Tool::Fill,
         Tool::Gradient,
+        Tool::Shape,
         Tool::Eyedropper,
         Tool::Text,
     ];
@@ -61,6 +63,7 @@ impl Tool {
             Tool::Retouch => "Retouch brush (dodge, burn, sponge, smudge, blur, sharpen)",
             Tool::Fill => "Fill",
             Tool::Gradient => "Gradient",
+            Tool::Shape => "Shapes",
             Tool::Eyedropper => "Eyedropper",
             Tool::Text => "Text",
         }
@@ -83,6 +86,7 @@ impl Tool {
             Tool::Retouch => Key::O,
             Tool::Fill => Key::G,
             Tool::Gradient => Key::D,
+            Tool::Shape => Key::U,
             Tool::Eyedropper => Key::I,
             Tool::Text => Key::T,
         })
@@ -120,6 +124,10 @@ impl RetouchMode {
 }
 
 pub struct Settings {
+    pub shape: brightwork_core::shapes::ShapeKind,
+    pub shape_fill: bool,
+    pub shape_stroke: bool,
+    pub shape_stroke_width: f32,
     pub retouch_mode: RetouchMode,
     /// Settings for each retouch mode (index = RetouchMode as usize).
     pub retouch: [RetouchKind; 6],
@@ -154,6 +162,10 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            shape: brightwork_core::shapes::ShapeKind::Rectangle,
+            shape_fill: true,
+            shape_stroke: false,
+            shape_stroke_width: 6.0,
             retouch_mode: RetouchMode::Dodge,
             retouch: [RetouchKind::dodge(), RetouchKind::burn(), RetouchKind::sponge(), RetouchKind::smudge(), RetouchKind::blur(), RetouchKind::sharpen()],
             retouch_size: 60.0,

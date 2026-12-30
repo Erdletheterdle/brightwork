@@ -2,6 +2,7 @@
 //! Pixel buffers sit behind `Arc`, so snapshots for undo only copy what an edit actually touches.
 
 use crate::adjust::Adjustment;
+use crate::effects::EffectEntry;
 use crate::blend::{composite_pixel, BlendMode};
 use image::{GrayImage, Rgba, RgbaImage};
 use rayon::prelude::*;
@@ -23,6 +24,13 @@ pub struct Rect {
 }
 
 impl Rect {
+    /// Grown by `n` on every side (not clipped; may start at 0).
+    pub fn grow(&self, n: u32) -> Rect {
+        let x = self.x.saturating_sub(n);
+        let y = self.y.saturating_sub(n);
+        Rect { x, y, w: self.x + self.w + n - x, h: self.y + self.h + n - y }
+    }
+
     pub fn new(x: u32, y: u32, w: u32, h: u32) -> Self {
         Rect { x, y, w, h }
     }
@@ -107,6 +115,8 @@ pub struct Layer {
     pub adjustment: Option<Adjustment>,
     /// Clipping mask: only shows where the nearest unclipped layer below has pixels.
     pub clip: bool,
+    /// Layer styles (shadow, glow, outline…), drawn live around the layer's pixels.
+    pub effects: Vec<EffectEntry>,
 }
 
 impl Layer {
@@ -123,6 +133,31 @@ impl Layer {
             locked: false,
             adjustment: None,
             clip: false,
+            effects: vec![],
+        }
+    }
+
+    pub fn has_effects(&self) -> bool {
+        !self.is_adjustment() && self.effects.iter().any(|e| e.enabled)
+    }
+
+    /// The layer's pixels with its styles drawn, over `area` grown by how far the styles reach
+    /// (so the part inside `area` is exact). Returns the image and where it sits on the canvas.
+    pub fn styled(&self, area: Rect) -> (RgbaImage, Rect) {
+        let reach = crate::effects::reach(&self.effects);
+        let (w, h) = (self.pixels.width(), self.pixels.height());
+        let grown = area.grow(reach).intersect(&Rect::new(0, 0, w, h));
+        let piece = crop_image(&self.pixels, grown);
+        (crate::effects::render(&piece, &self.effects), grown)
+    }
+
+    /// The layer's pixels as shown: with styles, if it has any.
+    pub fn shown_pixels(&self) -> Arc<RgbaImage> {
+        if self.has_effects() {
+            let (w, h) = (self.pixels.width(), self.pixels.height());
+            Arc::new(self.styled(Rect::new(0, 0, w, h)).0)
+        } else {
+            self.pixels.clone()
         }
     }
 
@@ -262,6 +297,8 @@ impl Document {
                 layers.push((l, l.clip));
             }
         }
+        // layers with styles: render them for this area first (styles reach outside the pixels)
+        let styled: Vec<Option<(RgbaImage, Rect)>> = layers.iter().map(|(l, _)| l.has_effects().then(|| l.styled(rect))).collect();
         out.as_mut()
             .par_chunks_mut(w * 4)
             .enumerate()
@@ -272,7 +309,7 @@ impl Document {
                 // coverage of the current clipping base at each pixel (0..1)
                 let mut base = vec![1.0f32; rw];
                 let mut seg = RgbaImage::new(rw as u32, 1);
-                for (layer, clipped) in &layers {
+                for (li, (layer, clipped)) in layers.iter().enumerate() {
                     let mask = layer.mask.as_ref().filter(|_| layer.mask_enabled).map(|m| &m.as_raw()[y * w..(y + 1) * w]);
                     let weight = |x: usize, base: &[f32]| {
                         let mut o = layer.opacity;
@@ -302,7 +339,14 @@ impl Document {
                         }
                         continue;
                     }
-                    let px = &layer.pixels.as_raw()[(y * w + x0) * 4..(y * w + x0 + rw) * 4];
+                    let px = match &styled[li] {
+                        Some((img, at)) => {
+                            let iw = at.w as usize;
+                            let start = ((y - at.y as usize) * iw + (x0 - at.x as usize)) * 4;
+                            &img.as_raw()[start..start + rw * 4]
+                        }
+                        None => &layer.pixels.as_raw()[(y * w + x0) * 4..(y * w + x0 + rw) * 4],
+                    };
                     for x in 0..rw {
                         let src = &px[x * 4..x * 4 + 4];
                         let o = weight(x, &base);
@@ -390,6 +434,7 @@ impl Document {
                 }
             });
         } else if top.visible {
+            let top = Layer { pixels: top.shown_pixels(), ..top };
             let mask = top.mask.clone().filter(|_| top.mask_enabled);
             let dst = below.pixels_mut();
             let w = dst.width() as usize;
@@ -469,6 +514,35 @@ mod tests {
         // hiding the base hides what is clipped to it
         d.layers[1].visible = false;
         assert_eq!(d.composite().get_pixel(1, 0).0, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn layer_styles_are_composited_and_match_in_pieces() {
+        use crate::effects::{EffectEntry, LayerEffect};
+        let mut d = Document::new(60, 40, [255, 255, 255, 255]).unwrap();
+        let mut px = RgbaImage::new(60, 40);
+        for y in 10..20 {
+            for x in 10..20 {
+                px.put_pixel(x, y, Rgba([255, 0, 0, 255]));
+            }
+        }
+        let mut l = Layer::new("box", px);
+        l.effects = vec![EffectEntry { effect: LayerEffect::DropShadow { color: [0, 0, 0, 255], opacity: 1.0, angle_deg: 135.0, distance: 6.0, size: 2.0, spread: 0.0 }, enabled: true }];
+        d.add_layer(l);
+        let full = d.composite();
+        assert!(full.get_pixel(23, 23).0[0] < 200, "shadow below-right of the box");
+        assert_eq!(full.get_pixel(15, 15).0, [255, 0, 0, 255]);
+        // compositing a small area must give exactly the same pixels as the full composite
+        let mut part = RgbaImage::new(60, 40);
+        d.composite_into(&mut part, Rect::new(18, 18, 10, 10));
+        for y in 18..28 {
+            for x in 18..28 {
+                assert_eq!(part.get_pixel(x, y), full.get_pixel(x, y), "at {x},{y}");
+            }
+        }
+        // disabled styles do nothing
+        d.layers[1].effects[0].enabled = false;
+        assert_eq!(d.composite().get_pixel(23, 23).0, [255, 255, 255, 255]);
     }
 
     #[test]

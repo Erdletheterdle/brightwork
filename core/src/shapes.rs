@@ -443,10 +443,11 @@ fn dt1d(f: &[f32], out: &mut [f32], v: &mut Vec<usize>, z: &mut Vec<f32>) {
     z[0] = f32::NEG_INFINITY;
     z[1] = f32::INFINITY;
     for q in 1..n {
-        let fq = f[q] + (q * q) as f32;
         loop {
             let p = v[k];
-            let s = (fq - (f[p] + (p * p) as f32)) / (2 * (q - p)) as f32;
+            // Intersection of the parabolas at p and q, written so nothing exceeds f32's exact
+            // integer range on wide images.
+            let s = (((f[q] - f[p]) as f64 / (q - p) as f64 + (q + p) as f64) / 2.0) as f32;
             if s <= z[k] {
                 // z[0] is -inf, so k never underflows.
                 k -= 1;
@@ -711,11 +712,14 @@ mod tests {
         assert!(diff <= 2, "90° rotation differs by {diff}");
         // 45°: area kept, corners reach out along the diagonals.
         let (d, _) = draw_on(80, 80, ShapeKind::Rectangle, (25.0, 25.0), (55.0, 55.0), 45.0, &s);
-        // Distance-based AA trims a little off sharp corners that are not pixel aligned.
+        // Coverage sampled from the distance at pixel centres runs ~0.6% low on 45° edges.
         assert!((area(&d) - 900.0).abs() < 9.0, "{}", area(&d));
         assert_eq!(a(&d, 40, 40 - 20), 255, "top corner now at the centre line");
         assert_eq!(a(&d, 26, 26), 0, "old corner is empty");
         // The outline rotates the same way.
+        // Positive angles turn clockwise on screen (as transform::rotate does): right → down.
+        let o = outline(&ShapeKind::Line, (40.0, 50.0), (60.0, 50.0), 90.0);
+        assert!((o[1].0 - 50.0).abs() < 1e-3 && (o[1].1 - 60.0).abs() < 1e-3, "{o:?}");
         let o = outline(&ShapeKind::Rectangle, (20.0, 25.0), (40.0, 35.0), 90.0);
         assert_eq!(o.len(), 5);
         let (x0, y0, x1, y1) = bbox(&o);
@@ -880,6 +884,26 @@ mod tests {
         assert!(stroke_selection(&mut img, &GrayImage::new(20, 20), RED, 3.0, StrokePosition::Inside).is_empty());
         assert!(stroke_selection(&mut img, &all, RED, f32::NAN, StrokePosition::Inside).is_empty());
         assert_eq!(area(&img), 0.0);
+    }
+
+    #[test]
+    fn edt_is_exact_on_wide_grids() {
+        let (w, h) = (6000, 3);
+        let seeds = [(4100usize, 0usize), (4900, 2), (5003, 1), (5999, 0), (17, 2)];
+        let mut seed = vec![false; w * h];
+        for &(x, y) in &seeds {
+            seed[y * w + x] = true;
+        }
+        let d = edt(&seed, w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let best = seeds
+                    .iter()
+                    .map(|&(sx, sy)| ((sx as f64 - x as f64).powi(2) + (sy as f64 - y as f64).powi(2)).sqrt())
+                    .fold(f64::INFINITY, f64::min);
+                assert!((d[y * w + x] as f64 - best).abs() < 1e-2 * best.max(1.0), "{x},{y}: {} vs {best}", d[y * w + x]);
+            }
+        }
     }
 
     #[test]

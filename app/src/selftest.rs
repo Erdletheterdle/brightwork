@@ -134,6 +134,79 @@ fn checks(dir: &Path) -> Vec<(&'static str, Box<dyn FnOnce() -> Check>)> {
             }
             Ok(done.join(" "))
         })),
+        ("adjustment layers, clipping, masks", Box::new(|| {
+            let mut doc = Document::from_image(photo(200, 100), "p").map_err(|e| e.to_string())?;
+            let before = doc.composite();
+            let mut adj = Layer::adjustment("Invert", Adjustment::Invert);
+            adj.mask = Some(Arc::new(selection::rect(200, 100, brightwork_core::Rect::new(0, 0, 100, 100))));
+            doc.add_layer(adj);
+            let c = doc.composite();
+            ensure(c.get_pixel(10, 10) != before.get_pixel(10, 10), "adjustment layer had no effect")?;
+            ensure(c.get_pixel(150, 10) == before.get_pixel(150, 10), "adjustment leaked past its mask")?;
+            doc.layers[1].clip = true;
+            let _ = doc.composite();
+            ensure(doc.merge_down(), "couldn't merge the adjustment down")?;
+            Ok("ok".into())
+        })),
+        ("free transform", Box::new(|| {
+            let mut doc = Document::from_image(RgbaImage::new(200, 200), "p").map_err(|e| e.to_string())?;
+            for y in 50..100 {
+                for x in 50..100 {
+                    doc.layers[0].pixels_mut().put_pixel(x, y, Rgba([255, 0, 0, 255]));
+                }
+            }
+            let from = transform::content_bounds(&doc.layers[0].pixels, None).ok_or("no content")?;
+            let mut p = transform::Placement::identity(from);
+            p.sx = 2.0;
+            p.sy = 2.0;
+            p.angle_deg = 45.0;
+            transform::free_transform(&mut doc, from, &p);
+            let b = transform::content_bounds(&doc.layers[0].pixels, None).ok_or("content vanished")?;
+            ensure(b.w > 130 && b.w < 150, &format!("unexpected size {b:?}"))?;
+            Ok(format!("{b:?}"))
+        })),
+        ("retouch, healing, content-aware fill", Box::new(|| {
+            use brightwork_core::retouch::{content_aware_fill, RetouchKind, RetouchStroke};
+            let img = Arc::new(photo(400, 300));
+            let mut work = (*img).clone();
+            for kind in [RetouchKind::dodge(), RetouchKind::burn(), RetouchKind::sponge(), RetouchKind::smudge(), RetouchKind::blur(), RetouchKind::sharpen(), RetouchKind::SpotHeal] {
+                let mut s = RetouchStroke::begin(kind.clone(), 40.0, 0.5, 0.15, &img, None);
+                for i in 0..20 {
+                    s.to(&mut work, 100.0 + i as f32 * 5.0, 150.0, 1.0);
+                }
+                s.finish(&mut work);
+                ensure(!s.dirty.is_empty(), &format!("{kind:?} changed nothing"))?;
+            }
+            let mut img = photo(400, 300);
+            let hole = selection::ellipse(400, 300, 150.0, 100.0, 220.0, 170.0);
+            let t = Instant::now();
+            let r = content_aware_fill(&mut img, &hole);
+            ensure(!r.is_empty(), "content-aware fill did nothing")?;
+            Ok(format!("7 brushes; fill in {:?}", t.elapsed()))
+        })),
+        ("shapes and layer styles", Box::new(|| {
+            use brightwork_core::effects::{EffectEntry, LayerEffect};
+            use brightwork_core::shapes::{draw, ShapeKind, ShapeStyle};
+            let mut img = RgbaImage::new(300, 300);
+            for k in [ShapeKind::Rectangle, ShapeKind::Ellipse, ShapeKind::Star { points: 5, inner: 0.4 }, ShapeKind::Arrow { head: 30.0 }, ShapeKind::Polygon { sides: 6 }] {
+                draw(&mut img, &k, (20.0, 20.0), (200.0, 200.0), 15.0, &ShapeStyle { fill: Some([0, 0, 255, 255]), stroke: Some(([255, 255, 255, 255], 4.0)) });
+            }
+            let mut doc = Document::from_image(photo(300, 300), "p").map_err(|e| e.to_string())?;
+            let mut l = Layer::new("shapes", img);
+            l.effects = LayerEffect::all_defaults().into_iter().map(|effect| EffectEntry { effect, enabled: true }).collect();
+            doc.add_layer(l);
+            let t = Instant::now();
+            let _ = doc.composite();
+            Ok(format!("composited 6 styles in {:?}", t.elapsed()))
+        })),
+        ("select colour range", Box::new(|| {
+            let img = photo(300, 200);
+            let c = img.get_pixel(150, 100).0;
+            let m = selection::color_range(&img, [c[0], c[1], c[2]], 50.0);
+            ensure(m.get_pixel(150, 100).0[0] == 255, "the picked colour itself wasn't selected")?;
+            ensure(m.as_raw().iter().any(|&v| v == 0), "everything was selected")?;
+            Ok("ok".into())
+        })),
         ("bad files are refused cleanly", Box::new(move || {
             let p = d3.join("selftest-bad.png");
             std::fs::write(&p, b"not an image").map_err(|e| e.to_string())?;

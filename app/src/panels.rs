@@ -306,6 +306,9 @@ fn layer_menu(app: &mut App, ui: &mut egui::Ui) {
     if is_adj && ui.button("Edit adjustment…").clicked() {
         app.edit_adjustment_layer();
     }
+    if !is_adj && ui.button("Layer style… (shadow, glow, outline)").clicked() {
+        app.open_layer_style();
+    }
     ui.separator();
     for (label, t) in [("Flip layer horizontally", transform::Turn::FlipH), ("Flip layer vertically", transform::Turn::FlipV), ("Rotate layer 180°", transform::Turn::Half)] {
         if ui.button(label).clicked() && !app.layer_locked() {
@@ -443,6 +446,53 @@ fn tool_options(app: &mut App, ui: &mut egui::Ui) {
     match app.tool {
         Tool::Brush => brush_sliders(ui, &mut s.brush),
         Tool::Eraser => brush_sliders(ui, &mut s.eraser),
+        Tool::Shape => {
+            use brightwork_core::shapes::ShapeKind as K;
+            let choices = [
+                ("Rectangle", K::Rectangle),
+                ("Rounded", K::RoundedRectangle { radius: 40.0 }),
+                ("Ellipse", K::Ellipse),
+                ("Line", K::Line),
+                ("Arrow", K::Arrow { head: 40.0 }),
+                ("Polygon", K::Polygon { sides: 6 }),
+                ("Star", K::Star { points: 5, inner: 0.45 }),
+            ];
+            let current = choices.iter().find(|(_, k)| std::mem::discriminant(k) == std::mem::discriminant(&s.shape)).map_or("Shape", |c| c.0);
+            egui::ComboBox::from_id_salt("shape").selected_text(current).show_ui(ui, |ui| {
+                for (n, k) in choices {
+                    if ui.selectable_label(std::mem::discriminant(&k) == std::mem::discriminant(&s.shape), n).clicked() {
+                        s.shape = k;
+                    }
+                }
+            });
+            match &mut s.shape {
+                K::RoundedRectangle { radius } => {
+                    ui.label("Corners");
+                    ui.add(egui::Slider::new(radius, 1.0..=500.0).logarithmic(true).suffix(" px"));
+                }
+                K::Arrow { head } => {
+                    ui.label("Head");
+                    ui.add(egui::Slider::new(head, 4.0..=400.0).logarithmic(true).suffix(" px"));
+                }
+                K::Polygon { sides } => {
+                    ui.label("Sides");
+                    ui.add(egui::Slider::new(sides, 3..=24));
+                }
+                K::Star { points, inner } => {
+                    ui.label("Points");
+                    ui.add(egui::Slider::new(points, 3..=24));
+                    ui.label("Depth");
+                    ui.add(egui::Slider::new(inner, 0.1..=0.9));
+                }
+                _ => {}
+            }
+            if !matches!(s.shape, K::Line | K::Arrow { .. }) {
+                ui.checkbox(&mut s.shape_fill, "Fill (primary)");
+                ui.checkbox(&mut s.shape_stroke, "Outline (secondary)");
+            }
+            ui.label("Width");
+            ui.add(egui::Slider::new(&mut s.shape_stroke_width, 1.0..=200.0).logarithmic(true).suffix(" px"));
+        }
         Tool::Heal => {
             ui.label("Size");
             ui.add(egui::Slider::new(&mut s.heal_size, 2.0..=500.0).logarithmic(true).suffix(" px"));
@@ -692,7 +742,7 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
     for i in (0..tab.doc.layers.len()).rev() {
         let active = i == tab.doc.active;
         let layer = &tab.doc.layers[i];
-        let (visible, locked, name, has_mask, is_adj, clip) = (layer.visible, layer.locked, layer.name.clone(), layer.mask.is_some(), layer.is_adjustment(), layer.clip);
+        let (visible, locked, name, has_mask, is_adj, clip, fx) = (layer.visible, layer.locked, layer.name.clone(), layer.mask.is_some(), layer.is_adjustment(), layer.clip, layer.has_effects());
         ui.horizontal(|ui| {
             ui.set_min_height(row_h);
             if ui.add(egui::Button::new(if visible { "👁" } else { "–" }).min_size(vec2(row_h, row_h)).selected(visible)).on_hover_text("Show or hide").clicked() {
@@ -709,7 +759,7 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
                     t.commit(if locked { "Unlock layer" } else { "Lock layer" }, before);
                 }));
             }
-            let label = format!("{}{}{name}{}", if clip { "↳ " } else { "" }, if is_adj { "◐ " } else { "" }, if has_mask && !is_adj { "  ▣" } else { "" });
+            let label = format!("{}{}{name}{}", if clip { "↳ " } else { "" }, if is_adj { "◐ " } else { "" }, if has_mask && !is_adj { "  ▣" } else { "" }) + if fx { "  fx" } else { "" };
             let resp = ui.add_sized(vec2(ui.available_width(), row_h), egui::Button::selectable(active, label));
             if resp.clicked() {
                 tab.doc.active = i;
@@ -780,9 +830,11 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
                 tab.doc.active_layer_mut().clip = clip;
                 tab.commit("Clipping mask", before);
             }
-            is_adj && ui.button("Edit adjustment…").clicked()
+            let style = !is_adj && ui.button("fx Style…").on_hover_text("Drop shadow, glow, outline, colour overlay").clicked();
+            (is_adj && ui.button("Edit adjustment…").clicked(), style)
         })
         .inner;
+    let (edit_adj, open_style) = edit_adj;
     let mut new_adj = None;
     ui.horizontal_wrapped(|ui| {
         let buttons: [(&str, &str, fn(&mut Document) -> bool); 6] = [
@@ -818,6 +870,9 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
     }
     if edit_adj {
         app.edit_adjustment_layer();
+    }
+    if open_style {
+        app.open_layer_style();
     }
 }
 

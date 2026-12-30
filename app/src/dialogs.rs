@@ -53,6 +53,8 @@ pub enum Dialog {
     Feather(f32),
     Grow(i32),
     Effect { effect: Effect, sent: Option<Effect>, preview: bool },
+    /// Layer styles of one layer: one entry per kind, edited live.
+    LayerStyle { layer_id: u64, entries: Vec<brightwork_core::effects::EffectEntry>, before: Document, open: usize },
     /// Select by colour: the composite is kept so changes are quick.
     ColorRange { color: [u8; 3], fuzz: f32, image: Arc<RgbaImage>, before: Document, shown: Option<([u8; 3], f32)> },
     /// Editing an adjustment layer's settings: changes show live; Cancel puts `before` back.
@@ -89,6 +91,23 @@ impl Dialog {
 }
 
 impl App {
+    pub fn open_layer_style(&mut self) {
+        use brightwork_core::effects::{EffectEntry, LayerEffect};
+        let Some(t) = self.tab() else { return };
+        let l = t.doc.active_layer();
+        if l.is_adjustment() {
+            self.error("Adjustment layers can't have styles. Pick a normal layer.");
+            return;
+        }
+        let entries = LayerEffect::all_defaults()
+            .into_iter()
+            .map(|d| {
+                l.effects.iter().find(|e| std::mem::discriminant(&e.effect) == std::mem::discriminant(&d)).cloned().unwrap_or(EffectEntry { effect: d, enabled: false })
+            })
+            .collect();
+        self.dialog = Some(Dialog::LayerStyle { layer_id: l.id, entries, before: t.doc.clone(), open: 0 });
+    }
+
     pub fn open_color_range(&mut self) {
         let Some(t) = self.tab() else { return };
         let image = Arc::new(t.doc.composite());
@@ -730,6 +749,122 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
                 keep = !(ok || cancel);
             });
+        }
+        Dialog::LayerStyle { layer_id, entries, before, open } => {
+            use brightwork_core::effects::LayerEffect as E;
+            use brightwork_core::shapes::StrokePosition;
+            let mut ok = false;
+            let mut cancel = false;
+            let mut changed = false;
+            egui::Window::new("Layer style").collapsible(false).resizable(false).default_pos(ctx.content_rect().right_top() + vec2(-460.0, 90.0)).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        for (i, e) in entries.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                changed |= ui.checkbox(&mut e.enabled, "").changed();
+                                let name = match e.effect {
+                                    E::DropShadow { .. } => "Drop shadow",
+                                    E::OuterGlow { .. } => "Outer glow",
+                                    E::InnerShadow { .. } => "Inner shadow",
+                                    E::InnerGlow { .. } => "Inner glow",
+                                    E::Stroke { .. } => "Outline",
+                                    E::ColorOverlay { .. } => "Colour overlay",
+                                };
+                                if ui.add(egui::Button::selectable(*open == i, name).min_size(vec2(130.0, if touch { 40.0 } else { 0.0 }))).clicked() {
+                                    *open = i;
+                                }
+                            });
+                        }
+                    });
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        ui.set_min_width(300.0);
+                        let e = &mut entries[*open];
+                        let before_fx = e.effect.clone();
+                        egui::Grid::new("fx-style").num_columns(2).spacing(vec2(10.0, if touch { 12.0 } else { 6.0 })).show(ui, |ui| {
+                            let colour = |ui: &mut egui::Ui, c: &mut [u8; 4]| {
+                                ui.label("Colour");
+                                let mut c32 = Color32::from_rgb(c[0], c[1], c[2]);
+                                if ui.color_edit_button_srgba(&mut c32).changed() {
+                                    *c = [c32.r(), c32.g(), c32.b(), 255];
+                                }
+                                ui.end_row();
+                            };
+                            let pct = |ui: &mut egui::Ui, label: &str, v: &mut f32| {
+                                ui.label(label);
+                                let mut x = *v * 100.0;
+                                if ui.add(egui::Slider::new(&mut x, 0.0..=100.0).suffix("%").integer()).changed() {
+                                    *v = x / 100.0;
+                                }
+                                ui.end_row();
+                            };
+                            match &mut e.effect {
+                                E::DropShadow { color, opacity, angle_deg, distance, size, spread } | E::InnerShadow { color, opacity, angle_deg, distance, size, spread } => {
+                                    colour(ui, color);
+                                    pct(ui, "Opacity", opacity);
+                                    slider(ui, "Angle (°)", angle_deg, -180.0..=180.0);
+                                    slider(ui, "Distance (px)", distance, 0.0..=500.0);
+                                    slider(ui, "Spread (%)", spread, 0.0..=100.0);
+                                    slider(ui, "Size (px)", size, 0.0..=250.0);
+                                }
+                                E::OuterGlow { color, opacity, size, spread } => {
+                                    colour(ui, color);
+                                    pct(ui, "Opacity", opacity);
+                                    slider(ui, "Spread (%)", spread, 0.0..=100.0);
+                                    slider(ui, "Size (px)", size, 0.0..=250.0);
+                                }
+                                E::InnerGlow { color, opacity, size } => {
+                                    colour(ui, color);
+                                    pct(ui, "Opacity", opacity);
+                                    slider(ui, "Size (px)", size, 0.0..=250.0);
+                                }
+                                E::Stroke { color, width, position } => {
+                                    colour(ui, color);
+                                    slider(ui, "Width (px)", width, 1.0..=250.0);
+                                    ui.label("Position");
+                                    ui.horizontal(|ui| {
+                                        ui.selectable_value(position, StrokePosition::Outside, "Outside");
+                                        ui.selectable_value(position, StrokePosition::Centre, "Centre");
+                                        ui.selectable_value(position, StrokePosition::Inside, "Inside");
+                                    });
+                                    ui.end_row();
+                                }
+                                E::ColorOverlay { color, opacity } => {
+                                    colour(ui, color);
+                                    pct(ui, "Opacity", opacity);
+                                }
+                            }
+                        });
+                        if e.effect != before_fx {
+                            // touching a setting turns that style on
+                            e.enabled = true;
+                            changed = true;
+                        }
+                    });
+                });
+                (ok, cancel) = ok_cancel(ui, "OK", touch);
+            });
+            let id = *layer_id;
+            if changed {
+                if let Some(t) = app.tab_mut() {
+                    if let Some(l) = t.doc.layers.iter_mut().find(|l| l.id == id) {
+                        l.effects = entries.iter().filter(|e| e.enabled).cloned().collect();
+                    }
+                    t.refresh();
+                }
+            }
+            if ok || cancel {
+                keep = false;
+                if let Some(t) = app.tab_mut() {
+                    let before = std::mem::replace(before, Document::new(1, 1, [0; 4]).unwrap());
+                    if ok {
+                        t.commit("Layer style", before);
+                    } else {
+                        t.doc = before;
+                        t.refresh();
+                    }
+                }
+            }
         }
         Dialog::ColorRange { color, fuzz, image, before, shown } => {
             let mut ok = false;

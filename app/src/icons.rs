@@ -123,6 +123,11 @@ pub fn paint_tool(painter: &Painter, rect: Rect, tool: Tool, color: Color32) {
                 painter.rect_filled(Rect::from_min_max(p(r, x - 0.1, 0.2), p(r, x + 0.1, 0.8)), 0.0, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a));
             }
         }
+        Tool::Shape => {
+            // a square overlapped by a circle
+            painter.rect_stroke(Rect::from_min_max(p(r, 0.05, 0.3), p(r, 0.6, 0.95)), 1.0, s, egui::StrokeKind::Middle);
+            painter.circle_stroke(p(r, 0.62, 0.38), r.width() * 0.32, s);
+        }
         Tool::Heal => {
             // a plaster: rounded bar at 45° with a pad and dots
             let c = r.center();
