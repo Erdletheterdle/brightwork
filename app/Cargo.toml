@@ -1,0 +1,11 @@
+[package]
+name = "brightwork"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+arboard = "3.7.0"
+brightwork-core = { version = "0.1.0", path = "../core" }
+eframe = { version = "0.38.1", features = ["glow", "persistence"] }
+image = "0.25.10"
+rfd = "0.18.0"

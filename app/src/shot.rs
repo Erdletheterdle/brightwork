@@ -1,0 +1,111 @@
+//! Scripted screenshots for checking the interface without a person at the screen.
+//! `BRIGHTWORK_SHOT=out.png BRIGHTWORK_SCRIPT="touch;tool=crop;effect=curves" brightwork photo.jpg`
+//! waits until the picture is open and idle, applies the script, saves a screenshot and quits.
+
+use crate::app::App;
+use crate::dialogs::Effect;
+use crate::tools::Tool;
+use eframe::egui;
+
+pub struct Shot {
+    path: String,
+    script: Vec<String>,
+    frames: u32,
+    applied: bool,
+    requested: bool,
+}
+
+pub fn from_env() -> Option<Shot> {
+    let path = std::env::var("BRIGHTWORK_SHOT").ok()?;
+    let script = std::env::var("BRIGHTWORK_SCRIPT").unwrap_or_default().split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    Some(Shot { path, script, frames: 0, applied: false, requested: false })
+}
+
+impl App {
+    pub fn run_shot(&mut self, ctx: &egui::Context) {
+        let Some(mut shot) = self.shot.take() else { return };
+        shot.frames += 1;
+        ctx.request_repaint();
+        let idle = self.jobs.is_empty() && self.preview_job.is_none();
+        if !shot.applied && idle && shot.frames > 5 {
+            shot.applied = true;
+            shot.frames = 0;
+            for cmd in shot.script.clone() {
+                let (k, v) = cmd.split_once('=').unwrap_or((cmd.as_str(), ""));
+                match k {
+                    "touch" => self.set_touch_mode(ctx, true, true),
+                    "size" => {
+                        let (w, h) = v.split_once('x').unwrap_or(("1400", "900"));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w.parse().unwrap_or(1400.0), h.parse().unwrap_or(900.0))));
+                    }
+                    "tool" => {
+                        if let Some(t) = Tool::ALL.iter().find(|t| t.name().to_lowercase().starts_with(&v.to_lowercase())) {
+                            self.tool = *t;
+                        }
+                    }
+                    "select" => {
+                        if let Some(t) = self.tab_mut() {
+                            let (w, h) = (t.doc.width, t.doc.height);
+                            t.doc.selection = Some(std::sync::Arc::new(brightwork_core::selection::ellipse(w, h, w as f32 * 0.2, h as f32 * 0.2, w as f32 * 0.7, h as f32 * 0.8)));
+                        }
+                    }
+                    "paint" => {
+                        // a brush stroke across the middle, through the same code the canvas uses
+                        if let Some(t) = self.tab_mut() {
+                            let (w, h) = (t.doc.width as f32, t.doc.height as f32);
+                            let brush = brightwork_core::paint::Brush { size: w / 30.0, color: [230, 60, 40, 255], ..Default::default() };
+                            let layer = t.doc.active_layer().pixels.clone();
+                            let pts: Vec<(f32, f32)> = (0..40).map(|i| (w * (0.1 + 0.02 * i as f32), h * (0.5 + 0.15 * (i as f32 / 4.0).sin()))).collect();
+                            let (img, _) = crate::canvas::stroke_for_test(&layer, brush, &pts);
+                            t.doc.active_layer_mut().pixels = std::sync::Arc::new(img);
+                            t.refresh();
+                        }
+                    }
+                    "layer" => self.edit("New layer", |d| {
+                        d.new_empty_layer();
+                        Ok(true)
+                    }),
+                    "effect" => {
+                        use brightwork_core::{adjust::*, filter::*};
+                        let e = match v {
+                            "curves" => Effect::Adjust(Adjustment::Curves(Curves { points: vec![(0.0, 0.0), (0.3, 0.2), (0.7, 0.85), (1.0, 1.0)], ..Default::default() })),
+                            "hue" => Effect::Adjust(Adjustment::HueSaturation(HueSaturation { hue: 40.0, saturation: 30.0, ..Default::default() })),
+                            "blur" => Effect::Filter(Filter::GaussianBlur(GaussianBlur { radius: 12.0 })),
+                            _ => Effect::Filter(Filter::Vignette(Vignette { amount: -60.0, ..Default::default() })),
+                        };
+                        self.open_effect(ctx, e);
+                    }
+                    "dialog" => {
+                        self.dialog = Some(match v {
+                            "resize" => crate::dialogs::Dialog::resize(3000, 3000),
+                            "help" => crate::dialogs::Dialog::Help,
+                            _ => crate::dialogs::Dialog::new_image(None),
+                        })
+                    }
+                    "crop" => {
+                        self.tool = Tool::Crop;
+                        if let Some(t) = self.tab_mut() {
+                            let (w, h) = (t.doc.width as f32, t.doc.height as f32);
+                            t.interaction = crate::canvas::Interaction::Crop { rect: [w * 0.15, h * 0.1, w * 0.85, h * 0.75], drag: None };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if shot.applied && idle && shot.frames > 20 && !shot.requested {
+            shot.requested = true;
+            let path = shot.path.clone();
+            let c2 = ctx.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
+                let size = img.size();
+                let bytes: Vec<u8> = img.pixels().iter().flat_map(|p| p.to_array()).collect();
+                if let Some(buf) = image::RgbaImage::from_raw(size[0] as u32, size[1] as u32, bytes) {
+                    let _ = buf.save(&path);
+                }
+                c2.send_viewport_cmd(egui::ViewportCommand::Close);
+            })));
+        }
+        self.shot = Some(shot);
+    }
+}

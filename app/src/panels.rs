@@ -1,0 +1,851 @@
+//! Menus, toolbars, side panels, the status bar and notifications.
+
+use crate::app::{App, Tab};
+use crate::canvas::{self, Interaction};
+use crate::dialogs::{self, Dialog};
+use crate::icons::{self, Action};
+use crate::tools::Tool;
+use brightwork_core::blend::BlendMode;
+use brightwork_core::paint::GradientShape;
+use brightwork_core::selection::{self, Combine};
+use brightwork_core::{transform, Document};
+use eframe::egui::{self, vec2, Color32, RichText, Sense};
+use std::sync::Arc;
+
+/// Bigger targets and text in touch mode; compact on a desktop with a mouse.
+pub fn apply_style(ctx: &egui::Context, touch: bool) {
+    ctx.all_styles_mut(|style| {
+        let s = &mut style.spacing;
+        if touch {
+            s.interact_size = vec2(48.0, 44.0);
+            s.button_padding = vec2(14.0, 10.0);
+            s.item_spacing = vec2(10.0, 10.0);
+            s.slider_width = 220.0;
+            s.combo_height = 400.0;
+            s.icon_width = 26.0;
+            s.icon_width_inner = 14.0;
+            s.scroll.bar_width = 18.0;
+            s.scroll.floating = false;
+        } else {
+            s.interact_size = vec2(40.0, 22.0);
+            s.button_padding = vec2(6.0, 3.0);
+            s.item_spacing = vec2(8.0, 5.0);
+            s.slider_width = 140.0;
+            s.icon_width = 14.0;
+            s.icon_width_inner = 8.0;
+            s.scroll.bar_width = 10.0;
+        }
+        let scale = if touch { 1.2 } else { 1.0 };
+        use egui::{FontFamily, FontId, TextStyle};
+        style.text_styles = [
+            (TextStyle::Small, FontId::new(10.0 * scale, FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(13.5 * scale, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(13.5 * scale, FontFamily::Proportional)),
+            (TextStyle::Heading, FontId::new(18.0 * scale, FontFamily::Proportional)),
+            (TextStyle::Monospace, FontId::new(12.5 * scale, FontFamily::Monospace)),
+        ]
+        .into();
+    });
+}
+
+fn icon_button(ui: &mut egui::Ui, action: Action, enabled: bool, tip: &str, touch: bool) -> bool {
+    let side = if touch { 48.0 } else { 30.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(side, side), if enabled { Sense::click() } else { Sense::hover() });
+    let visuals = ui.style().interact(&resp);
+    if resp.hovered() && enabled {
+        ui.painter().rect_filled(rect, 6.0, visuals.bg_fill);
+    }
+    let color = if enabled { visuals.fg_stroke.color } else { ui.visuals().weak_text_color() };
+    icons::paint_action(ui.painter(), rect, action, color);
+    resp.on_hover_text(tip).clicked() && enabled
+}
+
+pub fn menu_bar(app: &mut App, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    egui::Panel::top("menu").show(ui, |ui| {
+        egui::MenuBar::new().ui(ui, |ui| {
+            let has = !app.tabs.is_empty();
+            ui.menu_button("File", |ui| {
+                if ui.button("New…").clicked() {
+                    app.dialog = Some(Dialog::new_image(app.tab().map(|t| (t.doc.width, t.doc.height))));
+                }
+                if ui.button("Open…").clicked() {
+                    app.open_dialog(&ctx);
+                }
+                ui.add_enabled_ui(!app.recent.is_empty(), |ui| {
+                    ui.menu_button("Open recent", |ui| {
+                        for p in app.recent.clone() {
+                            if ui.button(p.display().to_string()).clicked() {
+                                app.open_path(&ctx, p);
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Clear list").clicked() {
+                            app.recent.clear();
+                        }
+                    });
+                });
+                ui.separator();
+                if ui.add_enabled(has, egui::Button::new("Save project").shortcut_text(ctx.format_shortcut(&cmd(egui::Key::S)))).clicked() {
+                    app.save(&ctx, false);
+                }
+                if ui.add_enabled(has, egui::Button::new("Save project as…")).clicked() {
+                    app.save(&ctx, true);
+                }
+                if ui.add_enabled(has, egui::Button::new("Export picture…").shortcut_text(ctx.format_shortcut(&cmd(egui::Key::E)))).clicked() {
+                    app.export_as(&ctx);
+                }
+                ui.separator();
+                if ui.add_enabled(has, egui::Button::new("Close")).clicked() {
+                    let slot = app.tabs[app.current].slot;
+                    app.close_tab(slot);
+                }
+                if ui.button("Quit").clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.add_enabled_ui(has, |ui| {
+                ui.menu_button("Edit", |ui| {
+                    let (u, r) = app.tab().map_or((None, None), |t| (t.history.undo_label().map(str::to_string), t.history.redo_label().map(str::to_string)));
+                    if ui.add_enabled(u.is_some(), egui::Button::new(format!("Undo {}", u.unwrap_or_default()))).clicked() {
+                        app.undo();
+                    }
+                    if ui.add_enabled(r.is_some(), egui::Button::new(format!("Redo {}", r.unwrap_or_default()))).clicked() {
+                        app.redo();
+                    }
+                    ui.separator();
+                    if ui.button("Cut").clicked() {
+                        app.cut();
+                    }
+                    if ui.button("Copy").clicked() {
+                        app.copy(false);
+                    }
+                    if ui.button("Copy merged").clicked() {
+                        app.copy(true);
+                    }
+                    if ui.button("Paste as new layer").clicked() {
+                        app.paste(false);
+                    }
+                    if ui.button("Paste as new picture").clicked() {
+                        app.paste(true);
+                    }
+                    ui.separator();
+                    if ui.button("Fill with primary colour").clicked() {
+                        app.fill_selection(true);
+                    }
+                    if ui.button("Fill with secondary colour").clicked() {
+                        app.fill_selection(false);
+                    }
+                    if ui.button("Delete (make transparent)").clicked() {
+                        app.delete_selection();
+                    }
+                });
+                ui.menu_button("Select", |ui| {
+                    if ui.button("All").clicked() {
+                        app.select_all();
+                    }
+                    if ui.button("None").clicked() {
+                        app.deselect();
+                    }
+                    if ui.button("Invert").clicked() {
+                        app.invert_selection();
+                    }
+                    if ui.button("From layer (opaque pixels)").clicked() {
+                        app.edit("Select layer", |d| {
+                            let px = d.active_layer().pixels.clone();
+                            let m = image::GrayImage::from_raw(d.width, d.height, px.as_raw().chunks(4).map(|p| p[3]).collect()).unwrap();
+                            d.selection = Some(Arc::new(m));
+                            Ok(true)
+                        });
+                    }
+                    ui.separator();
+                    if ui.button("Feather…").clicked() {
+                        app.dialog = Some(Dialog::Feather(5.0));
+                    }
+                    if ui.button("Grow or shrink…").clicked() {
+                        app.dialog = Some(Dialog::Grow(5));
+                    }
+                });
+                ui.menu_button("Image", |ui| {
+                    if ui.button("Resize…").clicked() {
+                        if let Some(t) = app.tab() {
+                            app.dialog = Some(Dialog::resize(t.doc.width, t.doc.height));
+                        }
+                    }
+                    if ui.button("Canvas size…").clicked() {
+                        if let Some(t) = app.tab() {
+                            app.dialog = Some(Dialog::canvas(t.doc.width, t.doc.height));
+                        }
+                    }
+                    if ui.button("Crop to selection").clicked() {
+                        app.crop_to_selection();
+                    }
+                    ui.separator();
+                    for (label, t) in [
+                        ("Rotate 90° clockwise", transform::Turn::Cw90),
+                        ("Rotate 90° counter-clockwise", transform::Turn::Ccw90),
+                        ("Rotate 180°", transform::Turn::Half),
+                        ("Flip horizontally", transform::Turn::FlipH),
+                        ("Flip vertically", transform::Turn::FlipV),
+                    ] {
+                        if ui.button(label).clicked() {
+                            app.edit(label, |d| {
+                                transform::turn(d, t);
+                                Ok(true)
+                            });
+                            if let Some(tab) = app.tab_mut() {
+                                tab.view.fit_pending = true;
+                            }
+                        }
+                    }
+                    if ui.button("Rotate or straighten…").clicked() {
+                        app.dialog = Some(Dialog::Rotate { degrees: 0.0, expand: true });
+                    }
+                    ui.separator();
+                    if ui.button("Flatten").clicked() {
+                        app.edit("Flatten", |d| {
+                            d.flatten();
+                            Ok(true)
+                        });
+                    }
+                });
+                ui.menu_button("Layer", |ui| layer_menu(app, ui));
+                ui.menu_button("Adjustments", |ui| {
+                    if let Some(e) = dialogs::adjustment_menu(ui) {
+                        app.open_effect(&ctx, e);
+                    }
+                });
+                ui.menu_button("Filters", |ui| {
+                    if let Some(e) = dialogs::filter_menu(ui) {
+                        app.open_effect(&ctx, e);
+                    }
+                });
+            });
+            ui.menu_button("View", |ui| {
+                if let Some(t) = app.tab_mut() {
+                    if ui.button("Zoom in").clicked() {
+                        t.view.step_zoom(true, None);
+                    }
+                    if ui.button("Zoom out").clicked() {
+                        t.view.step_zoom(false, None);
+                    }
+                    if ui.button("Fit on screen").clicked() {
+                        t.view.fit_pending = true;
+                    }
+                    if ui.button("Actual pixels (100%)").clicked() {
+                        t.view.set_zoom(1.0, None);
+                    }
+                    ui.separator();
+                }
+                let mut touch = app.touch_mode;
+                if ui.checkbox(&mut touch, "Touch mode (bigger controls)").changed() {
+                    app.set_touch_mode(&ctx, touch, true);
+                }
+                ui.checkbox(&mut app.settings.fingers_pan, "Fingers pan and zoom, pen draws");
+                ui.checkbox(&mut app.show_right_panel, "Show side panel");
+            });
+            ui.menu_button("Help", |ui| {
+                if ui.button("Touch and keyboard shortcuts").clicked() {
+                    app.dialog = Some(Dialog::Help);
+                }
+                if ui.button("About Brightwork").clicked() {
+                    app.dialog = Some(Dialog::About);
+                }
+            });
+        });
+    });
+}
+
+fn cmd(k: egui::Key) -> egui::KeyboardShortcut {
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, k)
+}
+
+fn layer_menu(app: &mut App, ui: &mut egui::Ui) {
+    let simple: [(&str, fn(&mut Document) -> bool); 6] = [
+        ("New layer", |d| {
+            d.new_empty_layer();
+            true
+        }),
+        ("Duplicate layer", |d| {
+            d.duplicate_layer();
+            true
+        }),
+        ("Delete layer", |d| d.delete_layer()),
+        ("Merge down", |d| d.merge_down()),
+        ("Move up", |d| d.move_layer(true)),
+        ("Move down", |d| d.move_layer(false)),
+    ];
+    for (label, f) in simple {
+        if ui.button(label).clicked() {
+            app.edit(label, |d| Ok(f(d)));
+        }
+    }
+    ui.separator();
+    for (label, t) in [("Flip layer horizontally", transform::Turn::FlipH), ("Flip layer vertically", transform::Turn::FlipV), ("Rotate layer 180°", transform::Turn::Half)] {
+        if ui.button(label).clicked() && !app.layer_locked() {
+            app.edit(label, |d| {
+                transform::turn_layer(d, t);
+                Ok(true)
+            });
+        }
+    }
+    ui.separator();
+    if ui.button("Mask from selection").clicked() {
+        app.edit("Add layer mask", |d| {
+            let m = d.selection.clone().unwrap_or_else(|| Arc::new(selection::all(d.width, d.height)));
+            let l = d.active_layer_mut();
+            l.mask = Some(m);
+            l.mask_enabled = true;
+            Ok(true)
+        });
+    }
+    let has_mask = app.tab().is_some_and(|t| t.doc.active_layer().mask.is_some());
+    if ui.add_enabled(has_mask, egui::Button::new("Invert mask")).clicked() {
+        app.edit("Invert mask", |d| {
+            let l = d.active_layer_mut();
+            l.mask = l.mask.as_ref().map(|m| Arc::new(selection::invert(m)));
+            Ok(true)
+        });
+    }
+    if ui.add_enabled(has_mask, egui::Button::new("Apply mask")).clicked() {
+        app.edit("Apply mask", |d| {
+            let l = d.active_layer_mut();
+            if let Some(m) = l.mask.take() {
+                for (p, v) in l.pixels_mut().pixels_mut().zip(m.as_raw()) {
+                    p.0[3] = ((p.0[3] as u32 * *v as u32) / 255) as u8;
+                }
+            }
+            Ok(true)
+        });
+    }
+    if ui.add_enabled(has_mask, egui::Button::new("Delete mask")).clicked() {
+        app.edit("Delete mask", |d| Ok(d.active_layer_mut().mask.take().is_some()));
+    }
+    if ui.add_enabled(has_mask, egui::Button::new("Selection from mask")).clicked() {
+        app.edit("Select mask", |d| {
+            d.selection = d.active_layer().mask.clone();
+            Ok(true)
+        });
+    }
+}
+
+pub fn change_brush_size(app: &mut App, factor: f32) {
+    let b = match app.tool {
+        Tool::Eraser => &mut app.settings.eraser,
+        Tool::Clone => &mut app.settings.clone,
+        _ => &mut app.settings.brush,
+    };
+    b.size = (b.size * factor).clamp(1.0, 2000.0).round();
+}
+
+/// The bar under the menu: file and undo buttons, zoom, then the current tool's options.
+pub fn top_bar(app: &mut App, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    let touch = app.touch_mode;
+    egui::Panel::top("options").show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if icon_button(ui, Action::Open, true, "Open (Ctrl+O)", touch) {
+                app.open_dialog(&ctx);
+            }
+            let has = !app.tabs.is_empty();
+            if icon_button(ui, Action::Save, has, "Save project (Ctrl+S)", touch) {
+                app.save(&ctx, false);
+            }
+            ui.separator();
+            let (cu, cr) = app.tab().map_or((false, false), |t| (t.history.can_undo(), t.history.can_redo()));
+            if icon_button(ui, Action::Undo, cu, "Undo (Ctrl+Z, or tap with two fingers)", touch) {
+                app.undo();
+            }
+            if icon_button(ui, Action::Redo, cr, "Redo (Ctrl+Y, or tap with three fingers)", touch) {
+                app.redo();
+            }
+            ui.separator();
+            if let Some(t) = app.tab_mut() {
+                if icon_button(ui, Action::ZoomOut, true, "Zoom out", touch) {
+                    t.view.step_zoom(false, None);
+                }
+                let pct = format!("{:.0}%", t.view.zoom * 100.0);
+                if ui.add(egui::Button::new(pct).min_size(vec2(if touch { 70.0 } else { 52.0 }, 0.0))).on_hover_text("Show actual pixels (100%)").clicked() {
+                    t.view.set_zoom(1.0, None);
+                }
+                if icon_button(ui, Action::ZoomIn, true, "Zoom in", touch) {
+                    t.view.step_zoom(true, None);
+                }
+                if icon_button(ui, Action::Fit, true, "Fit on screen (Ctrl+0)", touch) {
+                    t.view.fit_pending = true;
+                }
+                ui.separator();
+            }
+            if has {
+                tool_options(app, ui);
+            }
+        });
+    });
+}
+
+fn brush_sliders(ui: &mut egui::Ui, b: &mut brightwork_core::paint::Brush) {
+    ui.label("Size");
+    ui.add(egui::Slider::new(&mut b.size, 1.0..=1000.0).logarithmic(true).suffix(" px").integer());
+    ui.label("Hardness");
+    ui.add(egui::Slider::new(&mut b.hardness, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+    ui.label("Opacity");
+    ui.add(egui::Slider::new(&mut b.opacity, 0.01..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+    ui.label("Flow");
+    ui.add(egui::Slider::new(&mut b.flow, 0.01..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+    ui.menu_button("Pen", |ui| {
+        ui.checkbox(&mut b.pressure_size, "Pressure changes size");
+        ui.checkbox(&mut b.pressure_opacity, "Pressure changes opacity");
+        ui.label("Spacing");
+        ui.add(egui::Slider::new(&mut b.spacing, 0.02..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+    });
+}
+
+fn select_mode(ui: &mut egui::Ui, mode: &mut Combine) {
+    for m in Combine::ALL {
+        ui.selectable_value(mode, m, m.name());
+    }
+}
+
+fn tool_options(app: &mut App, ui: &mut egui::Ui) {
+    ui.label(RichText::new(app.tool.name()).strong());
+    let s = &mut app.settings;
+    match app.tool {
+        Tool::Brush => brush_sliders(ui, &mut s.brush),
+        Tool::Eraser => brush_sliders(ui, &mut s.eraser),
+        Tool::Clone => {
+            if ui.selectable_label(s.clone_pick_source, "Set source").on_hover_text("Then tap the spot to copy from (or Alt+click)").clicked() {
+                s.clone_pick_source = !s.clone_pick_source;
+            }
+            brush_sliders(ui, &mut s.clone);
+        }
+        Tool::RectSelect | Tool::EllipseSelect | Tool::Lasso => {
+            select_mode(ui, &mut s.select_mode);
+            ui.label("Feather");
+            ui.add(egui::Slider::new(&mut s.feather, 0.0..=100.0).suffix(" px"));
+        }
+        Tool::MagicWand => {
+            select_mode(ui, &mut s.select_mode);
+            ui.label("Tolerance");
+            ui.add(egui::Slider::new(&mut s.wand_tolerance, 0..=255));
+            ui.checkbox(&mut s.wand_contiguous, "Connected only");
+        }
+        Tool::Fill => {
+            ui.label("Tolerance");
+            ui.add(egui::Slider::new(&mut s.fill_tolerance, 0..=255));
+            ui.checkbox(&mut s.fill_contiguous, "Connected only");
+            ui.checkbox(&mut s.fill_all_layers, "Look at all layers");
+        }
+        Tool::Gradient => {
+            for (shape, n) in [(GradientShape::Linear, "Linear"), (GradientShape::Radial, "Radial"), (GradientShape::Reflected, "Reflected")] {
+                ui.selectable_value(&mut s.gradient, shape, n);
+            }
+            ui.checkbox(&mut s.gradient_to_transparent, "To transparent");
+        }
+        Tool::Eyedropper => {
+            ui.label("Sample");
+            egui::ComboBox::from_id_salt("pick").selected_text(match s.pick_radius {
+                0 => "1 pixel",
+                1 => "3×3 average",
+                2 => "5×5 average",
+                _ => "11×11 average",
+            }).show_ui(ui, |ui| {
+                ui.selectable_value(&mut s.pick_radius, 0, "1 pixel");
+                ui.selectable_value(&mut s.pick_radius, 1, "3×3 average");
+                ui.selectable_value(&mut s.pick_radius, 2, "5×5 average");
+                ui.selectable_value(&mut s.pick_radius, 5, "11×11 average");
+            });
+            ui.checkbox(&mut s.pick_all_layers, "All layers");
+        }
+        Tool::Crop => {
+            egui::ComboBox::from_id_salt("ratio").selected_text(match s.crop_ratio {
+                None => "Free".to_string(),
+                Some((a, b)) => format!("{a}:{b}"),
+            }).show_ui(ui, |ui| {
+                ui.selectable_value(&mut s.crop_ratio, None, "Free");
+                for r in [(1.0, 1.0), (4.0, 3.0), (3.0, 2.0), (16.0, 9.0), (5.0, 4.0), (3.0, 4.0), (2.0, 3.0), (9.0, 16.0)] {
+                    ui.selectable_value(&mut s.crop_ratio, Some(r), format!("{}:{}", r.0, r.1));
+                }
+            });
+            let active = app.tab().is_some_and(|t| matches!(t.interaction, Interaction::Crop { .. }));
+            if ui.add_enabled(active, egui::Button::new(RichText::new("✔ Apply crop").strong())).clicked() {
+                canvas::apply_crop(app);
+            }
+            if ui.add_enabled(active, egui::Button::new("Cancel")).clicked() {
+                if let Some(t) = app.tab_mut() {
+                    t.interaction = Interaction::None;
+                }
+            }
+        }
+        Tool::Text => {
+            ui.label("Tap the picture where the text should go.");
+        }
+        Tool::Move => {
+            ui.label("Drag to move the active layer.");
+        }
+        Tool::Hand => {
+            ui.label("Drag to pan. Pinch or scroll to zoom.");
+        }
+    }
+}
+
+pub fn tool_bar(app: &mut App, ui: &mut egui::Ui) {
+    let touch = app.touch_mode;
+    let side = if touch { 56.0 } else { 34.0 };
+    egui::Panel::left("tools").resizable(false).exact_size(side * 2.0 + 20.0).show(ui, |ui| {
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Grid::new("toolgrid").spacing(vec2(4.0, 4.0)).show(ui, |ui| {
+                for (i, t) in Tool::ALL.iter().enumerate() {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+                    let selected = app.tool == *t;
+                    let vis = ui.style().interact_selectable(&resp, selected);
+                    if selected || resp.hovered() {
+                        ui.painter().rect_filled(rect, 6.0, if selected { ui.visuals().selection.bg_fill } else { vis.bg_fill });
+                    }
+                    let color = if selected { ui.visuals().selection.stroke.color } else { vis.fg_stroke.color };
+                    icons::paint_tool(ui.painter(), rect, *t, color);
+                    let tip = match t.key() {
+                        Some(k) => format!("{} ({})", t.name(), k.name()),
+                        None => t.name().to_string(),
+                    };
+                    if resp.on_hover_text(tip).clicked() && app.tool != *t {
+                        if let Some(tab) = app.tab_mut() {
+                            canvas::cancel_interaction(tab);
+                        }
+                        app.tool = *t;
+                    }
+                    if i % 2 == 1 {
+                        ui.end_row();
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            colors(app, ui, side);
+        });
+    });
+}
+
+fn colors(app: &mut App, ui: &mut egui::Ui, side: f32) {
+    ui.vertical_centered(|ui| {
+        ui.spacing_mut().interact_size = vec2(side * 1.4, side * 0.8);
+        ui.color_edit_button_srgba_unmultiplied(&mut app.primary).on_hover_text("Primary colour (brush, fill, text)");
+        ui.color_edit_button_srgba_unmultiplied(&mut app.secondary).on_hover_text("Secondary colour (right-click, gradient end)");
+        ui.spacing_mut().interact_size = vec2(side * 0.6, side * 0.6);
+        ui.horizontal(|ui| {
+            if ui.button("⇅").on_hover_text("Swap colours").clicked() {
+                std::mem::swap(&mut app.primary, &mut app.secondary);
+            }
+            if ui.button("◐").on_hover_text("Black and white").clicked() {
+                app.primary = [0, 0, 0, 255];
+                app.secondary = [255, 255, 255, 255];
+            }
+        });
+    });
+    // quick swatches: big targets for fingers
+    let swatches: [[u8; 4]; 12] = [
+        [0, 0, 0, 255],
+        [255, 255, 255, 255],
+        [128, 128, 128, 255],
+        [220, 40, 40, 255],
+        [245, 140, 30, 255],
+        [250, 215, 50, 255],
+        [70, 180, 70, 255],
+        [40, 170, 200, 255],
+        [40, 90, 220, 255],
+        [140, 60, 200, 255],
+        [230, 90, 160, 255],
+        [120, 75, 40, 255],
+    ];
+    let cell = side * 0.62;
+    egui::Grid::new("swatches").spacing(vec2(3.0, 3.0)).show(ui, |ui| {
+        for (i, c) in swatches.iter().enumerate() {
+            let (rect, resp) = ui.allocate_exact_size(vec2(cell, cell), Sense::click());
+            ui.painter().rect_filled(rect, 3.0, Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]));
+            if resp.hovered() {
+                ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside);
+            }
+            if resp.clicked() {
+                app.primary = *c;
+            }
+            if resp.secondary_clicked() || resp.long_touched() {
+                app.secondary = *c;
+            }
+            if i % 3 == 2 {
+                ui.end_row();
+            }
+        }
+    });
+}
+
+pub fn right_panel(app: &mut App, ui: &mut egui::Ui) {
+    let width = if app.touch_mode { 330.0 } else { 260.0 };
+    egui::Panel::right("side").resizable(true).default_size(width).show(ui, |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            egui::CollapsingHeader::new(RichText::new("Layers").strong()).default_open(true).show(ui, |ui| layers(app, ui));
+            egui::CollapsingHeader::new(RichText::new("History").strong()).default_open(true).show(ui, |ui| history(app, ui));
+            egui::CollapsingHeader::new(RichText::new("Histogram").strong()).default_open(false).show(ui, |ui| histogram(app, ui));
+        });
+    });
+}
+
+fn layers(app: &mut App, ui: &mut egui::Ui) {
+    let touch = app.touch_mode;
+    let Some(tab) = app.tabs.get_mut(app.current) else { return };
+    let row_h = if touch { 48.0 } else { 26.0 };
+    let mut action: Option<Box<dyn FnOnce(&mut Tab)>> = None;
+    for i in (0..tab.doc.layers.len()).rev() {
+        let active = i == tab.doc.active;
+        let layer = &tab.doc.layers[i];
+        let (visible, locked, name, has_mask) = (layer.visible, layer.locked, layer.name.clone(), layer.mask.is_some());
+        ui.horizontal(|ui| {
+            ui.set_min_height(row_h);
+            if ui.add(egui::Button::new(if visible { "👁" } else { "–" }).min_size(vec2(row_h, row_h)).selected(visible)).on_hover_text("Show or hide").clicked() {
+                action = Some(Box::new(move |t: &mut Tab| {
+                    let before = t.doc.clone();
+                    t.doc.layers[i].visible = !visible;
+                    t.commit(if visible { "Hide layer" } else { "Show layer" }, before);
+                }));
+            }
+            if ui.add(egui::Button::new(if locked { "🔒" } else { "🔓" }).min_size(vec2(row_h, row_h)).selected(locked)).on_hover_text("Lock or unlock").clicked() {
+                action = Some(Box::new(move |t: &mut Tab| {
+                    let before = t.doc.clone();
+                    t.doc.layers[i].locked = !locked;
+                    t.commit(if locked { "Unlock layer" } else { "Lock layer" }, before);
+                }));
+            }
+            let label = if has_mask { format!("{name}  ◑") } else { name.clone() };
+            let resp = ui.add_sized(vec2(ui.available_width(), row_h), egui::Button::selectable(active, label));
+            if resp.clicked() {
+                tab.doc.active = i;
+            }
+            if resp.double_clicked() || resp.long_touched() {
+                tab.doc.active = i;
+                app.dialog = Some(Dialog::RenameLayer(name));
+            }
+        });
+    }
+    if let Some(a) = action {
+        a(tab);
+    }
+
+    // properties of the active layer: changes apply live, and become one undo step when the drag ends
+    let Some(tab) = app.tabs.get_mut(app.current) else { return };
+    ui.add_space(4.0);
+    let mut opacity = tab.doc.active_layer().opacity * 100.0;
+    let mut blend = tab.doc.active_layer().blend;
+    ui.horizontal(|ui| {
+        ui.label("Opacity");
+        let r = ui.add(egui::Slider::new(&mut opacity, 0.0..=100.0).suffix("%").integer());
+        if r.drag_started() || (r.changed() && tab.pending.is_none()) {
+            tab.pending.get_or_insert_with(|| ("Layer opacity".into(), tab.doc.clone()));
+        }
+        if r.changed() {
+            tab.doc.active_layer_mut().opacity = opacity / 100.0;
+            tab.display.invalidate_all();
+        }
+        if !r.dragged() && !r.has_focus() {
+            if let Some((label, before)) = tab.pending.take() {
+                tab.commit(&label, before);
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Blend");
+        egui::ComboBox::from_id_salt("blend").selected_text(blend.name()).show_ui(ui, |ui| {
+            for m in BlendMode::ALL {
+                ui.selectable_value(&mut blend, m, m.name());
+            }
+        });
+    });
+    if blend != tab.doc.active_layer().blend {
+        let before = tab.doc.clone();
+        tab.doc.active_layer_mut().blend = blend;
+        tab.commit("Blend mode", before);
+    }
+    if tab.doc.active_layer().mask.is_some() {
+        let mut on = tab.doc.active_layer().mask_enabled;
+        if ui.checkbox(&mut on, "Use layer mask").changed() {
+            let before = tab.doc.clone();
+            tab.doc.active_layer_mut().mask_enabled = on;
+            tab.commit("Layer mask", before);
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        let buttons: [(&str, &str, fn(&mut Document) -> bool); 6] = [
+            ("＋", "New layer", |d| {
+                d.new_empty_layer();
+                true
+            }),
+            ("⧉", "Duplicate layer", |d| {
+                d.duplicate_layer();
+                true
+            }),
+            ("⬆", "Move layer up", |d| d.move_layer(true)),
+            ("⬇", "Move layer down", |d| d.move_layer(false)),
+            ("⤓", "Merge down", |d| d.merge_down()),
+            ("🗑", "Delete layer", |d| d.delete_layer()),
+        ];
+        for (icon, label, f) in buttons {
+            if ui.add(egui::Button::new(icon).min_size(vec2(row_h, row_h))).on_hover_text(label).clicked() {
+                app.edit(label, |d| Ok(f(d)));
+            }
+        }
+    });
+}
+
+fn history(app: &mut App, ui: &mut egui::Ui) {
+    let Some(tab) = app.tabs.get_mut(app.current) else { return };
+    let (done, undone) = {
+        let (d, u) = tab.history.labels();
+        (d.iter().map(|s| s.to_string()).collect::<Vec<_>>(), u.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    };
+    let mut go: Option<usize> = None;
+    egui::ScrollArea::vertical().id_salt("hist").max_height(220.0).stick_to_bottom(true).show(ui, |ui| {
+        if ui.selectable_label(done.is_empty(), if tab.history.trimmed { "(older steps)" } else { "Opened" }).clicked() {
+            go = Some(0);
+        }
+        for (i, l) in done.iter().enumerate() {
+            if ui.selectable_label(i + 1 == done.len(), l).clicked() {
+                go = Some(i + 1);
+            }
+        }
+        for (i, l) in undone.iter().enumerate() {
+            if ui.add(egui::Button::selectable(false, RichText::new(l).weak())).clicked() {
+                go = Some(done.len() + i + 1);
+            }
+        }
+    });
+    if let Some(n) = go {
+        if matches!(tab.interaction, Interaction::None) {
+            tab.history.go_to(&mut tab.doc, n);
+            tab.refresh();
+        }
+    }
+    let mb = tab.history.bytes() as f64 / 1_048_576.0;
+    ui.label(RichText::new(format!("Undo memory: {mb:.0} MB")).small().weak());
+}
+
+fn histogram(app: &mut App, ui: &mut egui::Ui) {
+    let Some(tab) = app.tabs.get_mut(app.current) else { return };
+    let key = (tab.history.version(), tab.preview.as_ref().map(|p| p.0), tab.doc.width, tab.doc.height);
+    let id = egui::Id::unique(("histogram", tab.slot));
+    let cached: Option<((u64, Option<u64>, u32, u32), Arc<[[u32; 256]; 4]>)> = ui.data(|d| d.get_temp(id));
+    let hist = match cached {
+        Some((k, h)) if k == key => h,
+        _ => {
+            let h = Arc::new(brightwork_core::adjust::histogram(tab.display.composite()));
+            ui.data_mut(|d| d.insert_temp(id, (key, h.clone())));
+            h
+        }
+    };
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 110.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 4.0, Color32::from_gray(25));
+    let colors = [Color32::from_rgba_unmultiplied(255, 70, 70, 110), Color32::from_rgba_unmultiplied(70, 255, 70, 110), Color32::from_rgba_unmultiplied(80, 120, 255, 110), Color32::from_gray(200)];
+    let peak = hist[..3].iter().flat_map(|c| c[1..255].iter()).copied().max().unwrap_or(1).max(1) as f32;
+    for (ci, chan) in hist.iter().enumerate() {
+        let pts: Vec<egui::Pos2> = (0..256)
+            .map(|i| egui::pos2(rect.left() + rect.width() * i as f32 / 255.0, rect.bottom() - rect.height() * (chan[i] as f32 / peak).min(1.0)))
+            .collect();
+        p.add(egui::Shape::line(pts, egui::Stroke::new(if ci == 3 { 1.5 } else { 1.0 }, colors[ci])));
+    }
+}
+
+pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
+    egui::Panel::bottom("status").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            if let Some(label) = app.busy() {
+                ui.spinner();
+                ui.label(label.to_string());
+                ui.separator();
+            }
+            if let Some(t) = app.tab() {
+                ui.label(format!("{} × {} px", t.doc.width, t.doc.height));
+                ui.separator();
+                ui.label(format!("{} layer{}", t.doc.layers.len(), if t.doc.layers.len() == 1 { "" } else { "s" }));
+                if let Some(b) = t.doc.selection.as_ref().and_then(|s| selection::bounds(s)) {
+                    ui.separator();
+                    ui.label(format!("Selection {} × {}", b.w, b.h));
+                }
+                if let Some(pos) = ui.ctx().pointer_hover_pos() {
+                    if t.view.viewport.contains(pos) {
+                        let c = t.view.to_canvas(pos);
+                        if c.x >= 0.0 && c.y >= 0.0 && c.x < t.doc.width as f32 && c.y < t.doc.height as f32 {
+                            let px = t.display.composite().get_pixel(c.x as u32, c.y as u32).0;
+                            ui.separator();
+                            ui.label(format!("x {} y {}   R {} G {} B {} A {}", c.x as u32, c.y as u32, px[0], px[1], px[2], px[3]));
+                        }
+                    }
+                }
+            }
+        });
+    });
+}
+
+pub fn tab_strip(app: &mut App, ui: &mut egui::Ui) {
+    let mut close = None;
+    ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        for (i, t) in app.tabs.iter().enumerate() {
+            let label = format!("{}{}", if t.dirty() { "• " } else { "" }, t.title);
+            if ui.selectable_label(i == app.current, label).clicked() {
+                app.current = i;
+            }
+            if ui.small_button("×").on_hover_text("Close").clicked() {
+                close = Some(t.slot);
+            }
+            ui.add_space(6.0);
+        }
+    });
+    if let Some(s) = close {
+        app.close_tab(s);
+    }
+}
+
+pub fn welcome(app: &mut App, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    ui.vertical_centered(|ui| {
+        ui.add_space(ui.available_height() * 0.2);
+        ui.heading(RichText::new("Brightwork").size(36.0));
+        ui.label("Open a photo, drop one here, or start a blank picture.");
+        ui.add_space(16.0);
+        let big = vec2(220.0, if app.touch_mode { 56.0 } else { 36.0 });
+        if ui.add(egui::Button::new("Open a picture…").min_size(big)).clicked() {
+            app.open_dialog(&ctx);
+        }
+        if ui.add(egui::Button::new("New blank picture…").min_size(big)).clicked() {
+            app.dialog = Some(Dialog::new_image(None));
+        }
+        if ui.add(egui::Button::new("Paste from clipboard").min_size(big)).clicked() {
+            app.paste(true);
+        }
+        if !app.recent.is_empty() {
+            ui.add_space(20.0);
+            ui.label(RichText::new("Recent").strong());
+            for p in app.recent.clone().into_iter().take(8) {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
+                if ui.link(name).on_hover_text(p.display().to_string()).clicked() {
+                    app.open_path(&ctx, p);
+                }
+            }
+        }
+    });
+}
+
+pub fn toast(app: &mut App, ctx: &egui::Context) {
+    let Some((text, at, is_error)) = app.toast.clone() else { return };
+    let life = if is_error { 7.0 } else { 2.5 };
+    if at.elapsed().as_secs_f32() > life {
+        app.toast = None;
+        return;
+    }
+    egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -48.0)).interactable(true).show(ctx, |ui| {
+        egui::Frame::popup(ui.style()).fill(if is_error { Color32::from_rgb(120, 30, 30) } else { Color32::from_gray(45) }).show(ui, |ui| {
+            ui.set_max_width(520.0);
+            if ui.add(egui::Label::new(RichText::new(text).color(Color32::WHITE)).sense(Sense::click())).clicked() {
+                app.toast = None;
+            }
+        });
+    });
+    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+}

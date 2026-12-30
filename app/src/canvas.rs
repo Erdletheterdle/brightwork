@@ -1,0 +1,781 @@
+//! The canvas: zoom and pan, mouse/pen/touch input, the tools, and on-canvas overlays.
+//!
+//! Touch: one finger uses the current tool (or pans, when "fingers pan" is on because a pen is in use);
+//! two fingers pinch-zoom and pan; a quick two-finger tap undoes and a three-finger tap redoes.
+
+use crate::app::{App, Tab};
+use crate::tools::Tool;
+use brightwork_core::document::crop_image;
+use brightwork_core::paint::{self, Brush, BrushMode, Stroke};
+use brightwork_core::{selection, transform, Rect};
+use eframe::egui::{self, pos2, vec2, Color32, Pos2, Sense, Stroke as Line, Vec2};
+use image::RgbaImage;
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub struct View {
+    /// Screen points per canvas pixel.
+    pub zoom: f32,
+    /// Canvas pixel shown at the centre of the view.
+    pub center: Vec2,
+    pub fit_pending: bool,
+    /// Where the canvas was drawn last frame.
+    pub viewport: egui::Rect,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        View { zoom: 1.0, center: Vec2::ZERO, fit_pending: true, viewport: egui::Rect::NOTHING }
+    }
+}
+
+pub const ZOOM_MIN: f32 = 0.01;
+pub const ZOOM_MAX: f32 = 64.0;
+
+impl View {
+    pub fn to_screen(&self, p: Vec2) -> Pos2 {
+        self.viewport.center() + (p - self.center) * self.zoom
+    }
+    pub fn to_canvas(&self, p: Pos2) -> Vec2 {
+        (p - self.viewport.center()) / self.zoom + self.center
+    }
+    pub fn set_zoom(&mut self, z: f32, anchor: Option<Pos2>) {
+        let anchor = anchor.unwrap_or(self.viewport.center());
+        let before = self.to_canvas(anchor);
+        self.zoom = z.clamp(ZOOM_MIN, ZOOM_MAX);
+        let after = self.to_canvas(anchor);
+        self.center += before - after;
+    }
+    pub fn step_zoom(&mut self, zoom_in: bool, anchor: Option<Pos2>) {
+        const STEPS: [f32; 20] = [0.01, 0.02, 0.05, 0.0833, 0.125, 0.1667, 0.25, 0.333, 0.5, 0.667, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 32.0];
+        let z = if zoom_in {
+            STEPS.iter().copied().find(|s| *s > self.zoom * 1.01).unwrap_or(ZOOM_MAX)
+        } else {
+            STEPS.iter().rev().copied().find(|s| *s < self.zoom / 1.01).unwrap_or(ZOOM_MIN)
+        };
+        self.set_zoom(z, anchor);
+    }
+    pub fn fit(&mut self, w: u32, h: u32) {
+        let avail = self.viewport.shrink(16.0).size();
+        let z = (avail.x / w as f32).min(avail.y / h as f32).min(1.0);
+        self.zoom = z.clamp(ZOOM_MIN, ZOOM_MAX);
+        self.center = vec2(w as f32, h as f32) / 2.0;
+        self.fit_pending = false;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CropHandle {
+    Move,
+    /// (horizontal edge, vertical edge): -1 left/top, 0 none, 1 right/bottom
+    Edge(i8, i8),
+}
+
+pub enum Interaction {
+    None,
+    Pan,
+    /// Fingers on the screen in a multi-touch gesture; tool input is ignored until they all lift.
+    Gesture { started: f64, max_touches: usize, moved: f32 },
+    Stroke { stroke: Box<Stroke>, layer_id: u64, label: &'static str },
+    Selecting { start: Vec2, now: Vec2, points: Vec<(f32, f32)> },
+    Crop { rect: [f32; 4], drag: Option<(CropHandle, Vec2, [f32; 4])> },
+    Moving { start: Vec2, original: Arc<RgbaImage>, offset: (i64, i64), shown: (i64, i64) },
+    Gradient { from: Vec2, to: Vec2 },
+}
+
+fn checker(ctx: &egui::Context) -> egui::TextureId {
+    let id = egui::Id::unique("brightwork-checker");
+    if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return t.id();
+    }
+    let img = egui::ColorImage::new([2, 2], vec![Color32::from_gray(204), Color32::from_gray(153), Color32::from_gray(153), Color32::from_gray(204)]);
+    let tex = ctx.load_texture(
+        "checker",
+        img,
+        egui::TextureOptions { magnification: egui::TextureFilter::Nearest, minification: egui::TextureFilter::Nearest, wrap_mode: egui::TextureWrapMode::Repeat, mipmap_mode: None },
+    );
+    let tid = tex.id();
+    ctx.data_mut(|d| d.insert_temp(id, tex));
+    tid
+}
+
+/// Pen pressure from this frame's touch events (pens report a force, fingers usually don't).
+struct TouchInfo {
+    pressure: Option<f32>,
+    finger_started: bool,
+    pen_started: bool,
+}
+
+fn touch_info(ctx: &egui::Context) -> TouchInfo {
+    let mut t = TouchInfo { pressure: None, finger_started: false, pen_started: false };
+    ctx.input(|i| {
+        for e in &i.events {
+            if let egui::Event::Touch { force, phase, .. } = e {
+                if let Some(f) = force.filter(|f| *f > 0.0) {
+                    t.pressure = Some(f);
+                    if *phase == egui::TouchPhase::Start {
+                        t.pen_started = true;
+                    }
+                } else if *phase == egui::TouchPhase::Start {
+                    t.finger_started = true;
+                }
+            }
+        }
+    });
+    t
+}
+
+pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    let ppp = ctx.pixels_per_point();
+    let tool = app.tool;
+    let touch_mode = app.touch_mode;
+    let Some(tab) = app.tabs.get_mut(app.current) else { return };
+    tab.view.viewport = rect;
+    if tab.view.fit_pending {
+        tab.view.fit(tab.doc.width, tab.doc.height);
+    }
+
+    // ---- multi-touch: pinch zoom, two-finger pan, two/three-finger taps ----
+    let touch = touch_info(&ctx);
+    if let Some(mt) = ctx.multi_touch().filter(|m| m.num_touches >= 2) {
+        if !matches!(tab.interaction, Interaction::Gesture { .. }) {
+            cancel_interaction(tab);
+            tab.interaction = Interaction::Gesture { started: ctx.input(|i| i.time), max_touches: mt.num_touches, moved: 0.0 };
+        }
+        if let Interaction::Gesture { max_touches, moved, .. } = &mut tab.interaction {
+            *max_touches = (*max_touches).max(mt.num_touches);
+            *moved += mt.translation_delta.length() + (mt.zoom_delta - 1.0).abs() * 200.0;
+        }
+        let z = tab.view.zoom * mt.zoom_delta;
+        tab.view.set_zoom(z, Some(mt.center_pos));
+        tab.view.center -= mt.translation_delta / tab.view.zoom;
+    } else if let Interaction::Gesture { started, max_touches, moved } = tab.interaction {
+        // all fingers lifted?
+        if !ctx.input(|i| i.any_touches()) {
+            tab.interaction = Interaction::None;
+            let quick = ctx.input(|i| i.time) - started < 0.35 && moved < 20.0;
+            if quick && max_touches == 2 {
+                app.undo();
+            } else if quick && max_touches >= 3 {
+                app.redo();
+            }
+            return;
+        }
+    }
+    let gesturing = matches!(tab.interaction, Interaction::Gesture { .. });
+
+    // ---- mouse wheel: notches zoom around the cursor, trackpad scrolling pans ----
+    if response.hovered() && !gesturing {
+        let mut zoom_by = 1.0;
+        let mut pan = Vec2::ZERO;
+        ctx.input(|i| {
+            for e in &i.events {
+                if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = e {
+                    match unit {
+                        egui::MouseWheelUnit::Point if !modifiers.command => pan += *delta,
+                        _ => zoom_by *= 1.15f32.powf(delta.y.signum() * delta.y.abs().min(3.0)),
+                    }
+                }
+            }
+            zoom_by *= i.zoom_delta(); // trackpad pinch and ctrl+scroll
+        });
+        if zoom_by != 1.0 {
+            let z = tab.view.zoom * zoom_by;
+            tab.view.set_zoom(z, response.hover_pos());
+        }
+        tab.view.center -= pan / tab.view.zoom;
+    }
+
+    // ---- which input drives what ----
+    let space = ctx.input(|i| i.key_down(egui::Key::Space)) && !ctx.egui_wants_keyboard_input();
+    let middle = ctx.input(|i| i.pointer.middle_down());
+    let finger_pans = app.settings.fingers_pan && touch.finger_started;
+    let pressure = touch.pressure.unwrap_or(1.0);
+    let secondary = ctx.input(|i| i.pointer.secondary_down() || i.pointer.button_released(egui::PointerButton::Secondary));
+
+    if !gesturing {
+        if response.drag_started() && (tool == Tool::Hand || space || middle || finger_pans) {
+            cancel_interaction(tab);
+            tab.interaction = Interaction::Pan;
+        }
+        if matches!(tab.interaction, Interaction::Pan) {
+            tab.view.center -= response.drag_delta() / tab.view.zoom;
+            if !response.dragged() {
+                tab.interaction = Interaction::None;
+            }
+        } else {
+            tool_input(app, &ctx, &response, pressure, secondary);
+        }
+    }
+
+    // ---- draw ----
+    let Some(tab) = app.tabs.get_mut(app.current) else { return };
+    // The live effect preview replaces the active layer for display only.
+    let preview_doc;
+    let shown = if let Some((_, layer)) = &tab.preview {
+        let mut d = tab.doc.clone();
+        d.active_layer_mut().pixels = layer.clone();
+        preview_doc = d;
+        &preview_doc
+    } else {
+        &tab.doc
+    };
+    tab.display.sync(shown);
+    let view = tab.view.clone();
+    let origin = view.to_screen(Vec2::ZERO);
+    let canvas_rect = egui::Rect::from_min_size(origin, vec2(tab.doc.width as f32, tab.doc.height as f32) * view.zoom);
+    painter.rect_filled(canvas_rect.expand(1.0), 0.0, Color32::from_gray(20));
+    let cell = 8.0;
+    let uv = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(canvas_rect.width() / cell / 2.0, canvas_rect.height() / cell / 2.0));
+    painter.image(checker(&ctx), canvas_rect, uv, Color32::WHITE);
+    tab.display.paint(&ctx, &painter, origin, view.zoom, ppp);
+    if view.zoom >= 12.0 {
+        pixel_grid(&painter, &view, tab.doc.width, tab.doc.height);
+    }
+    draw_selection(tab, &painter, &ctx);
+    draw_interaction(tab, &painter, touch_mode);
+    if let Some(hover) = response.hover_pos() {
+        draw_cursor(app, &painter, hover, &ctx);
+    }
+    if matches!(app.tab().map(|t| &t.interaction), Some(Interaction::Stroke { .. } | Interaction::Moving { .. } | Interaction::Selecting { .. })) {
+        ctx.request_repaint();
+    }
+}
+
+/// Abandon what's in progress (a second finger landed mid-stroke, a tool switch, Escape).
+pub fn cancel_interaction(tab: &mut Tab) {
+    match std::mem::replace(&mut tab.interaction, Interaction::None) {
+        Interaction::Stroke { stroke, layer_id, .. } => {
+            if !stroke.dirty.is_empty() {
+                if let Some(l) = tab.doc.layers.iter_mut().find(|l| l.id == layer_id) {
+                    brightwork_core::document::paste_image(l.pixels_mut(), &stroke.before_patch(), stroke.dirty.x, stroke.dirty.y);
+                }
+                tab.display.invalidate(stroke.dirty);
+            }
+        }
+        Interaction::Moving { original, .. } => {
+            tab.doc.active_layer_mut().pixels = original;
+            tab.display.invalidate_all();
+        }
+        _ => {}
+    }
+}
+
+fn clip_point(v: Vec2) -> (f32, f32) {
+    (v.x, v.y)
+}
+
+fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pressure: f32, secondary: bool) {
+    let tool = app.tool;
+    let primary = app.primary;
+    let secondary_color = app.secondary;
+    let Some(pos) = response.interact_pointer_pos().or(response.hover_pos()) else { return };
+    let idx = app.current;
+    let p = app.tabs[idx].view.to_canvas(pos);
+
+    // all pointer positions this frame, for smooth strokes at high input rates
+    let moves: Vec<Vec2> = ctx.input(|i| {
+        i.events.iter().filter_map(|e| if let egui::Event::PointerMoved(m) = e { Some(*m) } else { None }).collect::<Vec<_>>()
+    })
+    .into_iter()
+    .map(|m| app.tabs[idx].view.to_canvas(m))
+    .collect();
+
+    match tool {
+        Tool::Brush | Tool::Eraser | Tool::Clone => {
+            if response.drag_started() || (response.clicked() && !matches!(app.tabs[idx].interaction, Interaction::Stroke { .. })) {
+                if app.layer_locked() {
+                    return;
+                }
+                let mut brush: Brush = match tool {
+                    Tool::Brush => app.settings.brush.clone(),
+                    Tool::Eraser => app.settings.eraser.clone(),
+                    _ => app.settings.clone.clone(),
+                };
+                if tool == Tool::Brush {
+                    brush.color = if secondary { secondary_color } else { primary };
+                }
+                if tool == Tool::Eraser {
+                    brush.mode = BrushMode::Erase;
+                }
+                if tool == Tool::Clone {
+                    if app.settings.clone_pick_source || ctx.input(|i| i.modifiers.alt) {
+                        app.settings.clone_source = Some((p.x, p.y));
+                        app.settings.clone_pick_source = false;
+                        app.settings.clone_offset = None;
+                        app.say("Clone source set. Now paint where you want the copy.");
+                        return;
+                    }
+                    let Some(src) = app.settings.clone_source else {
+                        app.error("Set a source first: press \"Set source\" and tap the spot to copy from (or Alt+click).");
+                        return;
+                    };
+                    let off = *app.settings.clone_offset.get_or_insert(((src.0 - p.x).round() as i32, (src.1 - p.y).round() as i32));
+                    brush.mode = BrushMode::Clone { dx: off.0, dy: off.1 };
+                }
+                let tab = &mut app.tabs[idx];
+                let layer = tab.doc.active_layer();
+                let (layer_id, pixels) = (layer.id, layer.pixels.clone());
+                let mut stroke = Stroke::begin(brush, &pixels, tab.doc.selection.clone());
+                drop(pixels);
+                let label = match tool {
+                    Tool::Brush => "Brush",
+                    Tool::Eraser => "Eraser",
+                    _ => "Clone stamp",
+                };
+                // start where the finger or pen went down, not where the drag was first noticed
+                let start = ctx.input(|i| i.pointer.press_origin()).map_or(p, |o| tab.view.to_canvas(o));
+                let r = stroke.to(tab.doc.active_layer_mut().pixels_mut(), start.x, start.y, pressure);
+                tab.display.invalidate(r);
+                tab.interaction = Interaction::Stroke { stroke: Box::new(stroke), layer_id, label };
+            }
+            let tab = &mut app.tabs[idx];
+            if let Interaction::Stroke { stroke, .. } = &mut tab.interaction {
+                let layer = tab.doc.active_layer_mut().pixels_mut();
+                for m in moves.iter().chain(std::iter::once(&p)) {
+                    let r = stroke.to(layer, m.x, m.y, pressure);
+                    tab.display.invalidate(r);
+                }
+            }
+            if !response.dragged() && !response.drag_started() {
+                finish_stroke(tab);
+            }
+        }
+        Tool::RectSelect | Tool::EllipseSelect | Tool::Lasso => {
+            let tab = &mut app.tabs[idx];
+            if response.drag_started() {
+                tab.interaction = Interaction::Selecting { start: p, now: p, points: vec![clip_point(p)] };
+            }
+            if let Interaction::Selecting { now, points, start } = &mut tab.interaction {
+                *now = p;
+                if tool == Tool::Lasso {
+                    for m in &moves {
+                        if points.last().is_none_or(|l| (l.0 - m.x).abs() + (l.1 - m.y).abs() > 1.0) {
+                            points.push(clip_point(*m));
+                        }
+                    }
+                }
+                // shift keeps squares and circles
+                if tool != Tool::Lasso && ctx.input(|i| i.modifiers.shift) {
+                    let d = (*now - *start).abs().max_elem();
+                    *now = *start + vec2(d.copysign(now.x - start.x), d.copysign(now.y - start.y));
+                }
+            }
+            if response.drag_stopped() {
+                if let Interaction::Selecting { start, now, points } = std::mem::replace(&mut tab.interaction, Interaction::None) {
+                    let (w, h) = (tab.doc.width, tab.doc.height);
+                    let shape = match tool {
+                        Tool::RectSelect => selection::rect(w, h, Rect::from_f32_clipped(start.x.round(), start.y.round(), now.x.round(), now.y.round(), w, h)),
+                        Tool::EllipseSelect => selection::ellipse(w, h, start.x, start.y, now.x, now.y),
+                        _ => selection::polygon(w, h, &points),
+                    };
+                    commit_selection(app, shape);
+                }
+            } else if response.clicked() {
+                // a tap without dragging clears the selection (in "new" mode)
+                if app.settings.select_mode == selection::Combine::Replace {
+                    app.deselect();
+                }
+            }
+        }
+        Tool::MagicWand => {
+            if response.clicked() && in_canvas(&app.tabs[idx], p) {
+                let tab = &app.tabs[idx];
+                let img = tab.doc.active_layer().pixels.clone();
+                let shape = selection::magic_wand(&img, p.x as u32, p.y as u32, app.settings.wand_tolerance, app.settings.wand_contiguous);
+                commit_selection(app, shape);
+            }
+        }
+        Tool::Eyedropper => {
+            if (response.clicked() || response.dragged()) && in_canvas(&app.tabs[idx], p) {
+                let tab = &app.tabs[idx];
+                let src = if app.settings.pick_all_layers { tab.display.composite().clone() } else { (*tab.doc.active_layer().pixels).clone() };
+                if let Some(c) = paint::pick_color(&src, p.x as u32, p.y as u32, app.settings.pick_radius) {
+                    if secondary {
+                        app.secondary = c;
+                    } else {
+                        app.primary = c;
+                    }
+                }
+            }
+        }
+        Tool::Fill => {
+            if response.clicked() && in_canvas(&app.tabs[idx], p) {
+                if app.layer_locked() {
+                    return;
+                }
+                let color = if secondary { secondary_color } else { primary };
+                let (tol, contiguous, all) = (app.settings.fill_tolerance, app.settings.fill_contiguous, app.settings.fill_all_layers);
+                let tab = &mut app.tabs[idx];
+                let sample = if all { tab.display.composite().clone() } else { (*tab.doc.active_layer().pixels).clone() };
+                let before = tab.doc.clone();
+                let sel = tab.doc.selection.clone();
+                let r = paint::fill(tab.doc.active_layer_mut().pixels_mut(), &sample, p.x as u32, p.y as u32, color, 1.0, tol, contiguous, sel.as_deref());
+                if !r.is_empty() {
+                    let id = tab.doc.active_layer().id;
+                    let old = crop_image(&before.active_layer().pixels, r);
+                    let new = crop_image(&tab.doc.active_layer().pixels, r);
+                    tab.history.record_pixels("Fill", id, r, old, new);
+                    tab.display.invalidate(r);
+                }
+            }
+        }
+        Tool::Gradient => {
+            let tab = &mut app.tabs[idx];
+            if response.drag_started() {
+                tab.interaction = Interaction::Gradient { from: p, to: p };
+            }
+            if let Interaction::Gradient { to, from } = &mut tab.interaction {
+                *to = p;
+                if ctx.input(|i| i.modifiers.shift) {
+                    // snap to 45°
+                    let d = *to - *from;
+                    let a = (d.y.atan2(d.x) / std::f32::consts::FRAC_PI_4).round() * std::f32::consts::FRAC_PI_4;
+                    *to = *from + vec2(a.cos(), a.sin()) * d.length();
+                }
+            }
+            if response.drag_stopped() {
+                if let Interaction::Gradient { from, to } = std::mem::replace(&mut tab.interaction, Interaction::None) {
+                    if (to - from).length() < 2.0 || app.layer_locked() {
+                        return;
+                    }
+                    let b = if app.settings.gradient_to_transparent { [primary[0], primary[1], primary[2], 0] } else { secondary_color };
+                    let shape = app.settings.gradient;
+                    app.edit("Gradient", |d| {
+                        let sel = d.selection.clone();
+                        paint::gradient(d.active_layer_mut().pixels_mut(), (from.x, from.y), (to.x, to.y), primary, b, shape, 1.0, sel.as_deref());
+                        Ok(true)
+                    });
+                }
+            }
+        }
+        Tool::Move => {
+            let tab = &mut app.tabs[idx];
+            if response.drag_started() {
+                if tab.doc.active_layer().locked {
+                    app.layer_locked();
+                    return;
+                }
+                tab.interaction = Interaction::Moving { start: p, original: tab.doc.active_layer().pixels.clone(), offset: (0, 0), shown: (0, 0) };
+            }
+            if let Interaction::Moving { start, original, offset, shown } = &mut tab.interaction {
+                *offset = ((p.x - start.x).round() as i64, (p.y - start.y).round() as i64);
+                if *offset != *shown {
+                    *shown = *offset;
+                    let mut out = RgbaImage::new(tab.doc.width, tab.doc.height);
+                    image::imageops::replace(&mut out, original.as_ref(), offset.0, offset.1);
+                    tab.doc.active_layer_mut().pixels = Arc::new(out);
+                    tab.display.invalidate_all();
+                }
+            }
+            if response.drag_stopped() {
+                if let Interaction::Moving { original, offset, .. } = std::mem::replace(&mut tab.interaction, Interaction::None) {
+                    if offset != (0, 0) {
+                        let mut before = tab.doc.clone();
+                        before.active_layer_mut().pixels = original;
+                        tab.commit("Move layer", before);
+                    }
+                }
+            }
+        }
+        Tool::Crop => crop_input(app, ctx, response, p),
+        Tool::Text => {
+            if response.clicked() {
+                if app.layer_locked() {
+                    return;
+                }
+                app.dialog = Some(crate::dialogs::Dialog::text_at(p.x, p.y));
+            }
+        }
+        Tool::Hand => {}
+    }
+}
+
+fn in_canvas(tab: &Tab, p: Vec2) -> bool {
+    p.x >= 0.0 && p.y >= 0.0 && p.x < tab.doc.width as f32 && p.y < tab.doc.height as f32
+}
+
+fn finish_stroke(tab: &mut Tab) {
+    if let Interaction::Stroke { stroke, layer_id, label } = std::mem::replace(&mut tab.interaction, Interaction::None) {
+        if stroke.dirty.is_empty() {
+            return;
+        }
+        let before = stroke.before_patch();
+        let after = tab.doc.layers.iter().find(|l| l.id == layer_id).map(|l| crop_image(&l.pixels, stroke.dirty));
+        if let Some(after) = after {
+            tab.history.record_pixels(label, layer_id, stroke.dirty, before, after);
+        }
+    }
+}
+
+fn commit_selection(app: &mut App, shape: image::GrayImage) {
+    let (mode, feather) = (app.settings.select_mode, app.settings.feather);
+    let shape = if feather > 0.0 { selection::feather(&shape, feather) } else { shape };
+    app.edit("Select", |d| {
+        let new = selection::combine(d.selection.as_deref(), shape, mode);
+        d.selection = new.map(Arc::new);
+        Ok(true)
+    });
+}
+
+pub fn handle_size(touch: bool) -> f32 {
+    if touch { 22.0 } else { 9.0 }
+}
+
+fn crop_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, p: Vec2) {
+    let touch = app.touch_mode;
+    let ratio = app.settings.crop_ratio;
+    let idx = app.current;
+    let tab = &mut app.tabs[idx];
+    let (w, h) = (tab.doc.width as f32, tab.doc.height as f32);
+    if !matches!(tab.interaction, Interaction::Crop { .. }) {
+        tab.interaction = Interaction::Crop { rect: [0.0, 0.0, w, h], drag: None };
+    }
+    let view = tab.view.clone();
+    let Interaction::Crop { rect, drag } = &mut tab.interaction else { return };
+    if response.drag_started() {
+        let Some(pos) = response.interact_pointer_pos() else { return };
+        let hs = handle_size(touch) * 1.5;
+        let corners = [rect[0], rect[1], rect[2], rect[3]];
+        let s0 = view.to_screen(vec2(corners[0], corners[1]));
+        let s1 = view.to_screen(vec2(corners[2], corners[3]));
+        let near = |a: f32, b: f32| (a - b).abs() <= hs;
+        let hx = if near(pos.x, s0.x) { -1 } else if near(pos.x, s1.x) { 1 } else { 0 };
+        let hy = if near(pos.y, s0.y) { -1 } else if near(pos.y, s1.y) { 1 } else { 0 };
+        let inside = pos.x > s0.x && pos.x < s1.x && pos.y > s0.y && pos.y < s1.y;
+        let handle = if hx != 0 || hy != 0 {
+            CropHandle::Edge(hx, hy)
+        } else if inside {
+            CropHandle::Move
+        } else {
+            // start a fresh crop box from here
+            *rect = [p.x, p.y, p.x, p.y];
+            CropHandle::Edge(1, 1)
+        };
+        *drag = Some((handle, p, *rect));
+    }
+    if let Some((handle, start, orig)) = *drag {
+        let d = p - start;
+        let mut r = orig;
+        match handle {
+            CropHandle::Move => {
+                let (bw, bh) = (orig[2] - orig[0], orig[3] - orig[1]);
+                r[0] = (orig[0] + d.x).clamp(0.0, w - bw);
+                r[1] = (orig[1] + d.y).clamp(0.0, h - bh);
+                r[2] = r[0] + bw;
+                r[3] = r[1] + bh;
+            }
+            CropHandle::Edge(hx, hy) => {
+                if hx < 0 {
+                    r[0] = (orig[0] + d.x).clamp(0.0, orig[2] - 1.0);
+                }
+                if hx > 0 {
+                    r[2] = (orig[2] + d.x).clamp(orig[0] + 1.0, w);
+                }
+                if hy < 0 {
+                    r[1] = (orig[1] + d.y).clamp(0.0, orig[3] - 1.0);
+                }
+                if hy > 0 {
+                    r[3] = (orig[3] + d.y).clamp(orig[1] + 1.0, h);
+                }
+                let fixed = ratio.or_else(|| ctx.input(|i| i.modifiers.shift).then_some((orig[2] - orig[0], orig[3] - orig[1])));
+                if let Some((rw, rh)) = fixed.filter(|(a, b)| *a > 0.0 && *b > 0.0) {
+                    let want = rw / rh;
+                    let (bw, bh) = (r[2] - r[0], r[3] - r[1]);
+                    if bw / bh > want {
+                        let nw = bh * want;
+                        if hx < 0 { r[0] = r[2] - nw } else { r[2] = r[0] + nw }
+                    } else {
+                        let nh = bw / want;
+                        if hy < 0 { r[1] = r[3] - nh } else { r[3] = r[1] + nh }
+                    }
+                }
+            }
+        }
+        *rect = [r[0].round(), r[1].round(), r[2].round(), r[3].round()];
+        if response.drag_stopped() || !response.dragged() {
+            *drag = None;
+        }
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Enter)) && !ctx.egui_wants_keyboard_input() {
+        apply_crop(app);
+    }
+}
+
+/// The crop box in progress, as a canvas rectangle.
+pub fn crop_rect(tab: &Tab) -> Option<Rect> {
+    if let Interaction::Crop { rect, .. } = &tab.interaction {
+        let r = Rect::from_f32_clipped(rect[0], rect[1], rect[2], rect[3], tab.doc.width, tab.doc.height);
+        (!r.is_empty()).then_some(r)
+    } else {
+        None
+    }
+}
+
+pub fn apply_crop(app: &mut App) {
+    let Some(r) = app.tab().and_then(crop_rect) else { return };
+    if let Some(t) = app.tab_mut() {
+        t.interaction = Interaction::None;
+    }
+    if r != app.tab().map(|t| t.doc.bounds()).unwrap_or_default() {
+        app.crop_to(r);
+    }
+}
+
+fn pixel_grid(painter: &egui::Painter, view: &View, w: u32, h: u32) {
+    let clip = painter.clip_rect();
+    let a = view.to_canvas(clip.min);
+    let b = view.to_canvas(clip.max);
+    let stroke = Line::new(1.0, Color32::from_black_alpha(40));
+    for x in (a.x.floor().max(0.0) as u32)..=(b.x.ceil().min(w as f32) as u32) {
+        let s = view.to_screen(vec2(x as f32, 0.0)).x;
+        painter.vline(s, view.to_screen(vec2(0.0, 0.0)).y..=view.to_screen(vec2(0.0, h as f32)).y, stroke);
+    }
+    for y in (a.y.floor().max(0.0) as u32)..=(b.y.ceil().min(h as f32) as u32) {
+        let s = view.to_screen(vec2(0.0, y as f32)).y;
+        painter.hline(view.to_screen(vec2(0.0, 0.0)).x..=view.to_screen(vec2(w as f32, 0.0)).x, s, stroke);
+    }
+}
+
+fn draw_selection(tab: &mut Tab, painter: &egui::Painter, ctx: &egui::Context) {
+    let Some(sel) = tab.doc.selection.clone() else {
+        tab.outline = None;
+        return;
+    };
+    let key = Arc::as_ptr(&sel) as usize;
+    if tab.outline.as_ref().is_none_or(|(k, _)| *k != key) {
+        tab.outline = Some((key, selection::outline(&sel)));
+    }
+    let view = &tab.view;
+    let (_, segs) = tab.outline.as_ref().unwrap();
+    let t = ctx.input(|i| i.time) as f32;
+    if segs.len() > 40_000 {
+        // too detailed to draw every edge: show its bounds
+        if let Some(b) = selection::bounds(&sel) {
+            let r = egui::Rect::from_min_max(view.to_screen(vec2(b.x as f32, b.y as f32)), view.to_screen(vec2(b.right() as f32, b.bottom() as f32)));
+            painter.rect_stroke(r, 0.0, Line::new(1.0, Color32::WHITE), egui::StrokeKind::Middle);
+        }
+        return;
+    }
+    let clip = painter.clip_rect();
+    let offset = (t * 8.0) % 8.0;
+    let mut black = vec![];
+    for [a, b] in segs {
+        let (pa, pb) = (view.to_screen(vec2(a.0 as f32, a.1 as f32)), view.to_screen(vec2(b.0 as f32, b.1 as f32)));
+        if !clip.intersects(egui::Rect::from_two_pos(pa, pb).expand(1.0)) {
+            continue;
+        }
+        painter.line_segment([pa, pb], Line::new(1.0, Color32::WHITE));
+        black.push((pa, pb));
+    }
+    for (pa, pb) in black {
+        painter.extend(egui::Shape::dashed_line_with_offset(&[pa, pb], Line::new(1.0, Color32::BLACK), &[4.0], &[4.0], offset));
+    }
+    ctx.request_repaint_after(std::time::Duration::from_millis(80));
+}
+
+fn draw_interaction(tab: &Tab, painter: &egui::Painter, touch: bool) {
+    let view = &tab.view;
+    let white = Line::new(1.5, Color32::WHITE);
+    let dark = Line::new(3.0, Color32::from_black_alpha(160));
+    match &tab.interaction {
+        Interaction::Selecting { start, now, points } => {
+            let (a, b) = (view.to_screen(*start), view.to_screen(*now));
+            if points.len() > 2 && (b - a).length() > 0.0 && points.len() as f32 > 2.0 {
+                let pts: Vec<Pos2> = points.iter().map(|p| view.to_screen(vec2(p.0, p.1))).collect();
+                if pts.len() > 2 {
+                    painter.add(egui::Shape::line(pts.clone(), dark));
+                    painter.add(egui::Shape::line(pts, white));
+                    return;
+                }
+            }
+            let r = egui::Rect::from_two_pos(a, b);
+            painter.rect_stroke(r, 0.0, dark, egui::StrokeKind::Middle);
+            painter.rect_stroke(r, 0.0, white, egui::StrokeKind::Middle);
+        }
+        Interaction::Crop { rect, .. } => {
+            let r = egui::Rect::from_min_max(view.to_screen(vec2(rect[0], rect[1])), view.to_screen(vec2(rect[2], rect[3])));
+            let all = painter.clip_rect();
+            let shade = Color32::from_black_alpha(150);
+            painter.rect_filled(egui::Rect::from_min_max(all.min, pos2(all.max.x, r.min.y)), 0.0, shade);
+            painter.rect_filled(egui::Rect::from_min_max(pos2(all.min.x, r.max.y), all.max), 0.0, shade);
+            painter.rect_filled(egui::Rect::from_min_max(pos2(all.min.x, r.min.y), pos2(r.min.x, r.max.y)), 0.0, shade);
+            painter.rect_filled(egui::Rect::from_min_max(pos2(r.max.x, r.min.y), pos2(all.max.x, r.max.y)), 0.0, shade);
+            painter.rect_stroke(r, 0.0, white, egui::StrokeKind::Middle);
+            for i in 1..3 {
+                let f = i as f32 / 3.0;
+                painter.vline(r.min.x + r.width() * f, r.y_range(), Line::new(1.0, Color32::from_white_alpha(90)));
+                painter.hline(r.x_range(), r.min.y + r.height() * f, Line::new(1.0, Color32::from_white_alpha(90)));
+            }
+            let hs = handle_size(touch);
+            for x in [r.min.x, r.center().x, r.max.x] {
+                for y in [r.min.y, r.center().y, r.max.y] {
+                    if x == r.center().x && y == r.center().y {
+                        continue;
+                    }
+                    painter.circle(pos2(x, y), hs / 2.0, Color32::WHITE, Line::new(1.0, Color32::BLACK));
+                }
+            }
+        }
+        Interaction::Gradient { from, to } => {
+            let (a, b) = (view.to_screen(*from), view.to_screen(*to));
+            painter.line_segment([a, b], dark);
+            painter.line_segment([a, b], white);
+            painter.circle(a, 5.0, Color32::WHITE, Line::new(1.0, Color32::BLACK));
+            painter.circle(b, 5.0, Color32::BLACK, Line::new(1.0, Color32::WHITE));
+        }
+        _ => {}
+    }
+}
+
+fn draw_cursor(app: &App, painter: &egui::Painter, hover: Pos2, ctx: &egui::Context) {
+    let Some(tab) = app.tab() else { return };
+    let brush = match app.tool {
+        Tool::Brush => Some(&app.settings.brush),
+        Tool::Eraser => Some(&app.settings.eraser),
+        Tool::Clone => Some(&app.settings.clone),
+        _ => None,
+    };
+    if let Some(b) = brush {
+        let r = (b.size * tab.view.zoom / 2.0).max(1.5);
+        painter.circle_stroke(hover, r, Line::new(2.5, Color32::from_black_alpha(150)));
+        painter.circle_stroke(hover, r, Line::new(1.0, Color32::WHITE));
+        if app.tool == Tool::Clone {
+            if let (Some(src), Some(off)) = (app.settings.clone_source, app.settings.clone_offset) {
+                let p = tab.view.to_canvas(hover) + vec2(off.0 as f32, off.1 as f32);
+                let s = tab.view.to_screen(p);
+                painter.circle_stroke(s, r, Line::new(1.0, Color32::from_rgb(255, 200, 0)));
+                let _ = src;
+            } else if let Some(src) = app.settings.clone_source {
+                let s = tab.view.to_screen(vec2(src.0, src.1));
+                painter.line_segment([s - vec2(8.0, 0.0), s + vec2(8.0, 0.0)], Line::new(1.5, Color32::from_rgb(255, 200, 0)));
+                painter.line_segment([s - vec2(0.0, 8.0), s + vec2(0.0, 8.0)], Line::new(1.5, Color32::from_rgb(255, 200, 0)));
+            }
+        }
+        ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+    } else {
+        ctx.set_cursor_icon(match app.tool {
+            Tool::Hand => egui::CursorIcon::Grab,
+            Tool::Move => egui::CursorIcon::Move,
+            Tool::Text => egui::CursorIcon::Text,
+            _ => egui::CursorIcon::Crosshair,
+        });
+    }
+}
+
+/// Used by the self-test: drive a stroke through the same code path as the canvas.
+#[allow(dead_code)]
+pub fn stroke_for_test(layer: &Arc<RgbaImage>, brush: Brush, points: &[(f32, f32)]) -> (RgbaImage, Rect) {
+    let mut img = (**layer).clone();
+    let mut s = Stroke::begin(brush, layer, None);
+    for (x, y) in points {
+        s.to(&mut img, *x, *y, 1.0);
+    }
+    (img, s.dirty)
+}
+
+#[allow(dead_code)]
+fn _unused(_: transform::Turn) {}

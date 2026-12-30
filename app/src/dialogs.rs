@@ -1,0 +1,874 @@
+//! Dialogs: new picture, resize, canvas size, rotate, adjustments and filters (with live preview),
+//! text, export quality, crash recovery, unsaved-changes prompts, help and about.
+
+use crate::app::App;
+use brightwork_core::adjust::{self, Adjustment, Channel};
+use brightwork_core::filter::{self, Filter};
+use brightwork_core::text::{self, Align};
+use brightwork_core::transform::{self, Anchor, Resample};
+use brightwork_core::{selection, Layer};
+use eframe::egui::{self, vec2, Color32, RichText, Sense};
+use image::{GrayImage, RgbaImage};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    Adjust(Adjustment),
+    Filter(Filter),
+}
+
+impl Effect {
+    pub fn apply(&self, img: &mut RgbaImage, mask: Option<&GrayImage>) {
+        match self {
+            Effect::Adjust(a) => a.apply(img, mask),
+            Effect::Filter(f) => f.apply(img, mask),
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            Effect::Adjust(a) => a.name(),
+            Effect::Filter(f) => f.name(),
+        }
+    }
+    /// Effects with nothing to set are applied straight away.
+    fn has_settings(&self) -> bool {
+        !matches!(self, Effect::Adjust(Adjustment::Invert | Adjustment::Desaturate) | Effect::Filter(Filter::EdgeDetect))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Background {
+    White,
+    Black,
+    Transparent,
+    Primary,
+}
+
+pub enum Dialog {
+    NewImage { w: u32, h: u32, bg: Background },
+    Resize { w: u32, h: u32, orig: (u32, u32), keep: bool, how: Resample },
+    Canvas { w: u32, h: u32, orig: (u32, u32), anchor: Anchor },
+    Rotate { degrees: f32, expand: bool },
+    Feather(f32),
+    Grow(i32),
+    Effect { effect: Effect, sent: Option<Effect>, preview: bool },
+    Text { x: f32, y: f32, text: String },
+    RenameLayer(String),
+    JpegQuality(PathBuf),
+    Recover(Vec<(String, PathBuf)>),
+    Help,
+    About,
+}
+
+impl Dialog {
+    pub fn new_image(like: Option<(u32, u32)>) -> Self {
+        let (w, h) = like.unwrap_or((1920, 1080));
+        Dialog::NewImage { w, h, bg: Background::White }
+    }
+    pub fn resize(w: u32, h: u32) -> Self {
+        Dialog::Resize { w, h, orig: (w, h), keep: true, how: Resample::Lanczos }
+    }
+    pub fn canvas(w: u32, h: u32) -> Self {
+        Dialog::Canvas { w, h, orig: (w, h), anchor: Anchor::default() }
+    }
+    pub fn text_at(x: f32, y: f32) -> Self {
+        Dialog::Text { x, y, text: String::new() }
+    }
+    pub fn is_effect(&self) -> bool {
+        matches!(self, Dialog::Effect { .. })
+    }
+    /// Dialogs that make no sense once the picture they were for is closed.
+    pub fn needs_document(&self) -> bool {
+        !matches!(self, Dialog::NewImage { .. } | Dialog::Recover(_) | Dialog::Help | Dialog::About)
+    }
+}
+
+impl App {
+    pub fn open_effect(&mut self, ctx: &egui::Context, effect: Effect) {
+        if self.layer_locked() {
+            return;
+        }
+        if !effect.has_settings() {
+            self.apply_effect(ctx, effect);
+            return;
+        }
+        self.cancel_preview();
+        self.dialog = Some(Dialog::Effect { effect, sent: None, preview: true });
+    }
+}
+
+pub fn adjustment_menu(ui: &mut egui::Ui) -> Option<Effect> {
+    use adjust::*;
+    let items: Vec<(&str, Adjustment)> = vec![
+        ("Brightness and contrast…", Adjustment::BrightnessContrast(BrightnessContrast::default())),
+        ("Exposure…", Adjustment::Exposure(Exposure::default())),
+        ("Levels…", Adjustment::Levels(Levels::default())),
+        ("Curves…", Adjustment::Curves(Curves::default())),
+        ("Hue and saturation…", Adjustment::HueSaturation(HueSaturation::default())),
+        ("Vibrance…", Adjustment::Vibrance(Vibrance::default())),
+        ("White balance…", Adjustment::WhiteBalance(WhiteBalance::default())),
+        ("Colour balance…", Adjustment::ColorBalance(ColorBalance::default())),
+        ("Shadows and highlights…", Adjustment::ShadowsHighlights(ShadowsHighlights::default())),
+        ("Black and white…", Adjustment::BlackWhite(BlackWhite::default())),
+        ("Channel mixer…", Adjustment::ChannelMixer(ChannelMixer::default())),
+        ("Sepia…", Adjustment::Sepia(Sepia::default())),
+        ("Threshold…", Adjustment::Threshold(Threshold::default())),
+        ("Posterize…", Adjustment::Posterize(Posterize::default())),
+        ("Desaturate", Adjustment::Desaturate),
+        ("Invert", Adjustment::Invert),
+    ];
+    let mut out = None;
+    for (label, a) in items {
+        if ui.button(label).clicked() {
+            out = Some(Effect::Adjust(a));
+        }
+        if label.starts_with("Shadows") || label.starts_with("Channel") {
+            ui.separator();
+        }
+    }
+    ui.separator();
+    if ui.button("Auto levels").clicked() {
+        out = Some(Effect::Adjust(Adjustment::Levels(Levels::default()))).map(|_| Effect::Adjust(Adjustment::Invert)).and(None);
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("auto-levels"), true));
+    }
+    out
+}
+
+pub fn filter_menu(ui: &mut egui::Ui) -> Option<Effect> {
+    use filter::*;
+    let mut out = None;
+    let mut item = |ui: &mut egui::Ui, label: &str, f: Filter| {
+        if ui.button(label).clicked() {
+            out = Some(Effect::Filter(f));
+        }
+    };
+    ui.menu_button("Blur", |ui| {
+        item(ui, "Gaussian blur…", Filter::GaussianBlur(GaussianBlur::default()));
+        item(ui, "Box blur…", Filter::BoxBlur(BoxBlur::default()));
+        item(ui, "Motion blur…", Filter::MotionBlur(MotionBlur::default()));
+        item(ui, "Zoom blur…", Filter::RadialZoomBlur(RadialZoomBlur::default()));
+    });
+    ui.menu_button("Sharpen", |ui| {
+        item(ui, "Unsharp mask…", Filter::UnsharpMask(UnsharpMask::default()));
+        item(ui, "Sharpen…", Filter::Sharpen(Sharpen::default()));
+        item(ui, "Clarity…", Filter::Clarity(Clarity::default()));
+    });
+    ui.menu_button("Noise", |ui| {
+        item(ui, "Reduce noise (median)…", Filter::Median(Median::default()));
+        item(ui, "Add noise…", Filter::AddNoise(AddNoise::default()));
+    });
+    ui.menu_button("Stylize", |ui| {
+        item(ui, "Find edges", Filter::EdgeDetect);
+        item(ui, "Emboss…", Filter::Emboss(Emboss::default()));
+        item(ui, "Pixelate…", Filter::Pixelate(Pixelate::default()));
+        item(ui, "Glow…", Filter::Glow(Glow::default()));
+    });
+    ui.menu_button("Photo", |ui| {
+        item(ui, "Vignette…", Filter::Vignette(Vignette::default()));
+        item(ui, "Dehaze…", Filter::Dehaze(Dehaze::default()));
+    });
+    out
+}
+
+/// A labelled slider; returns true when the value changed.
+fn slider(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>) -> bool {
+    ui.label(label);
+    let r = ui.add(egui::Slider::new(v, range).clamping(egui::SliderClamping::Always));
+    ui.end_row();
+    r.changed()
+}
+
+fn slider_u32(ui: &mut egui::Ui, label: &str, v: &mut u32, range: std::ops::RangeInclusive<u32>) -> bool {
+    ui.label(label);
+    let r = ui.add(egui::Slider::new(v, range));
+    ui.end_row();
+    r.changed()
+}
+
+fn channel_pick(ui: &mut egui::Ui, c: &mut Channel) -> bool {
+    let mut changed = false;
+    ui.label("Channel");
+    ui.horizontal(|ui| {
+        for (ch, n) in [(Channel::Rgb, "RGB"), (Channel::Red, "Red"), (Channel::Green, "Green"), (Channel::Blue, "Blue")] {
+            changed |= ui.selectable_value(c, ch, n).changed();
+        }
+    });
+    ui.end_row();
+    changed
+}
+
+/// The settings for one effect. Returns true if anything changed.
+fn effect_settings(ui: &mut egui::Ui, e: &mut Effect, touch: bool) -> bool {
+    let mut ch = false;
+    egui::Grid::new("fx").num_columns(2).spacing(vec2(12.0, if touch { 12.0 } else { 6.0 })).show(ui, |ui| match e {
+        Effect::Adjust(a) => match a {
+            Adjustment::BrightnessContrast(s) => {
+                ch |= slider(ui, "Brightness", &mut s.brightness, -100.0..=100.0);
+                ch |= slider(ui, "Contrast", &mut s.contrast, -100.0..=100.0);
+            }
+            Adjustment::Exposure(s) => {
+                ch |= slider(ui, "Exposure (stops)", &mut s.exposure_ev, -5.0..=5.0);
+                ch |= slider(ui, "Offset", &mut s.offset, -0.5..=0.5);
+                ch |= slider(ui, "Gamma", &mut s.gamma, 0.1..=9.99);
+            }
+            Adjustment::Levels(s) => {
+                ch |= channel_pick(ui, &mut s.channel);
+                ch |= slider(ui, "Input black", &mut s.in_black, 0.0..=254.0);
+                ch |= slider(ui, "Input white", &mut s.in_white, 1.0..=255.0);
+                ch |= slider(ui, "Midtones (gamma)", &mut s.gamma, 0.1..=9.99);
+                ch |= slider(ui, "Output black", &mut s.out_black, 0.0..=255.0);
+                ch |= slider(ui, "Output white", &mut s.out_white, 0.0..=255.0);
+                if s.in_white <= s.in_black {
+                    s.in_white = (s.in_black + 1.0).min(255.0);
+                }
+            }
+            Adjustment::Curves(s) => {
+                ch |= channel_pick(ui, &mut s.channel);
+                ui.label("");
+                ch |= curve_editor(ui, s, touch);
+                ui.end_row();
+            }
+            Adjustment::HueSaturation(s) => {
+                ch |= slider(ui, "Hue", &mut s.hue, -180.0..=180.0);
+                ch |= slider(ui, "Saturation", &mut s.saturation, -100.0..=100.0);
+                ch |= slider(ui, "Lightness", &mut s.lightness, -100.0..=100.0);
+                ui.label("");
+                ch |= ui.checkbox(&mut s.colorize, "Colorize").changed();
+                ui.end_row();
+            }
+            Adjustment::Vibrance(s) => {
+                ch |= slider(ui, "Vibrance", &mut s.vibrance, -100.0..=100.0);
+                ch |= slider(ui, "Saturation", &mut s.saturation, -100.0..=100.0);
+            }
+            Adjustment::WhiteBalance(s) => {
+                ch |= slider(ui, "Temperature (blue ↔ yellow)", &mut s.temperature, -100.0..=100.0);
+                ch |= slider(ui, "Tint (green ↔ magenta)", &mut s.tint, -100.0..=100.0);
+            }
+            Adjustment::ColorBalance(s) => {
+                for (name, t) in [("Shadows", &mut s.shadows), ("Midtones", &mut s.midtones), ("Highlights", &mut s.highlights)] {
+                    ui.label(RichText::new(name).strong());
+                    ui.end_row();
+                    ch |= slider(ui, "Cyan ↔ Red", &mut t[0], -100.0..=100.0);
+                    ch |= slider(ui, "Magenta ↔ Green", &mut t[1], -100.0..=100.0);
+                    ch |= slider(ui, "Yellow ↔ Blue", &mut t[2], -100.0..=100.0);
+                }
+                ui.label("");
+                ch |= ui.checkbox(&mut s.preserve_luminosity, "Keep brightness").changed();
+                ui.end_row();
+            }
+            Adjustment::ShadowsHighlights(s) => {
+                ch |= slider(ui, "Lift shadows", &mut s.shadows, 0.0..=100.0);
+                ch |= slider(ui, "Recover highlights", &mut s.highlights, 0.0..=100.0);
+            }
+            Adjustment::BlackWhite(s) => {
+                ch |= slider(ui, "Reds", &mut s.red, -200.0..=300.0);
+                ch |= slider(ui, "Yellows", &mut s.yellow, -200.0..=300.0);
+                ch |= slider(ui, "Greens", &mut s.green, -200.0..=300.0);
+                ch |= slider(ui, "Cyans", &mut s.cyan, -200.0..=300.0);
+                ch |= slider(ui, "Blues", &mut s.blue, -200.0..=300.0);
+                ch |= slider(ui, "Magentas", &mut s.magenta, -200.0..=300.0);
+            }
+            Adjustment::ChannelMixer(s) => {
+                for (name, row) in [("Red output", &mut s.red), ("Green output", &mut s.green), ("Blue output", &mut s.blue)] {
+                    ui.label(RichText::new(name).strong());
+                    ui.end_row();
+                    ch |= slider(ui, "from Red %", &mut row[0], -200.0..=200.0);
+                    ch |= slider(ui, "from Green %", &mut row[1], -200.0..=200.0);
+                    ch |= slider(ui, "from Blue %", &mut row[2], -200.0..=200.0);
+                    ch |= slider(ui, "Constant %", &mut row[3], -200.0..=200.0);
+                }
+                ui.label("");
+                ch |= ui.checkbox(&mut s.monochrome, "Monochrome").changed();
+                ui.end_row();
+            }
+            Adjustment::Threshold(s) => ch |= slider(ui, "Level", &mut s.level, 0.0..=255.0),
+            Adjustment::Posterize(s) => ch |= slider_u32(ui, "Levels", &mut s.levels, 2..=255),
+            Adjustment::Sepia(s) => ch |= slider(ui, "Amount", &mut s.amount, 0.0..=100.0),
+            Adjustment::Invert | Adjustment::Desaturate => {}
+        },
+        Effect::Filter(f) => match f {
+            Filter::GaussianBlur(s) => ch |= slider(ui, "Radius (px)", &mut s.radius, 0.1..=250.0),
+            Filter::BoxBlur(s) => ch |= slider(ui, "Radius (px)", &mut s.radius, 0.0..=250.0),
+            Filter::MotionBlur(s) => {
+                ch |= slider(ui, "Angle (°)", &mut s.angle_deg, -180.0..=180.0);
+                ch |= slider(ui, "Distance (px)", &mut s.distance, 0.0..=500.0);
+            }
+            Filter::RadialZoomBlur(s) => {
+                ch |= slider(ui, "Amount", &mut s.amount, 0.0..=100.0);
+                ch |= slider(ui, "Centre X", &mut s.center.0, 0.0..=1.0);
+                ch |= slider(ui, "Centre Y", &mut s.center.1, 0.0..=1.0);
+            }
+            Filter::UnsharpMask(s) => {
+                ch |= slider(ui, "Amount (%)", &mut s.amount, 0.0..=500.0);
+                ch |= slider(ui, "Radius (px)", &mut s.radius, 0.1..=100.0);
+                ch |= slider(ui, "Threshold", &mut s.threshold, 0.0..=255.0);
+            }
+            Filter::Sharpen(s) => ch |= slider(ui, "Amount", &mut s.amount, 0.0..=500.0),
+            Filter::Median(s) => ch |= slider_u32(ui, "Radius (px)", &mut s.radius, 1..=10),
+            Filter::AddNoise(s) => {
+                ch |= slider(ui, "Amount", &mut s.amount, 0.0..=100.0);
+                ui.label("");
+                ch |= ui.checkbox(&mut s.monochrome, "Monochrome").changed();
+                ui.end_row();
+                ui.label("");
+                if ui.button("New pattern").clicked() {
+                    s.seed = s.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ch = true;
+                }
+                ui.end_row();
+            }
+            Filter::EdgeDetect => {}
+            Filter::Emboss(s) => {
+                ch |= slider(ui, "Angle (°)", &mut s.angle_deg, -180.0..=180.0);
+                ch |= slider(ui, "Height", &mut s.height, 1.0..=10.0);
+                ch |= slider(ui, "Amount", &mut s.amount, 1.0..=500.0);
+            }
+            Filter::Pixelate(s) => ch |= slider_u32(ui, "Cell size (px)", &mut s.size, 2..=200),
+            Filter::Vignette(s) => {
+                ch |= slider(ui, "Amount (− darker, + lighter)", &mut s.amount, -100.0..=100.0);
+                ch |= slider(ui, "Size", &mut s.size, 0.0..=100.0);
+                ch |= slider(ui, "Roundness", &mut s.roundness, -100.0..=100.0);
+                ch |= slider(ui, "Feather", &mut s.feather, 0.0..=100.0);
+            }
+            Filter::Clarity(s) => ch |= slider(ui, "Amount", &mut s.amount, -100.0..=100.0),
+            Filter::Dehaze(s) => ch |= slider(ui, "Amount (− adds haze)", &mut s.amount, -100.0..=100.0),
+            Filter::Glow(s) => {
+                ch |= slider(ui, "Radius (px)", &mut s.radius, 1.0..=250.0);
+                ch |= slider(ui, "Strength", &mut s.strength, 0.0..=100.0);
+            }
+        },
+    });
+    ch
+}
+
+/// Drag points to shape the curve; tap empty space to add a point; double-tap (or long-press) a point to remove it.
+fn curve_editor(ui: &mut egui::Ui, c: &mut adjust::Curves, touch: bool) -> bool {
+    let side = if touch { 300.0 } else { 256.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click_and_drag());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 2.0, Color32::from_gray(25));
+    for i in 1..4 {
+        let f = i as f32 / 4.0;
+        p.vline(rect.left() + rect.width() * f, rect.y_range(), egui::Stroke::new(1.0, Color32::from_gray(55)));
+        p.hline(rect.x_range(), rect.top() + rect.height() * f, egui::Stroke::new(1.0, Color32::from_gray(55)));
+    }
+    p.line_segment([rect.left_bottom(), rect.right_top()], egui::Stroke::new(1.0, Color32::from_gray(70)));
+    let to_screen = |(x, y): (f32, f32)| egui::pos2(rect.left() + x * rect.width(), rect.bottom() - y * rect.height());
+    let to_curve = |s: egui::Pos2| (((s.x - rect.left()) / rect.width()).clamp(0.0, 1.0), ((rect.bottom() - s.y) / rect.height()).clamp(0.0, 1.0));
+    let lut = c.lut();
+    let line: Vec<egui::Pos2> = (0..256).map(|i| to_screen((i as f32 / 255.0, lut[i] as f32 / 255.0))).collect();
+    p.add(egui::Shape::line(line, egui::Stroke::new(2.0, Color32::WHITE)));
+    let grab = if touch { 22.0 } else { 9.0 };
+    let id = ui.scope_id().with("curve-drag");
+    let mut changed = false;
+    if c.points.is_empty() {
+        c.points = vec![(0.0, 0.0), (1.0, 1.0)];
+    }
+    let nearest = |pos: egui::Pos2, pts: &[(f32, f32)]| {
+        pts.iter().enumerate().map(|(i, q)| (i, to_screen(*q).distance(pos))).filter(|(_, d)| *d <= grab).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+    };
+    if let Some(pos) = resp.interact_pointer_pos() {
+        if resp.drag_started() {
+            let i = nearest(pos, &c.points).unwrap_or_else(|| {
+                c.points.push(to_curve(pos));
+                c.points.len() - 1
+            });
+            ui.data_mut(|d| d.insert_temp(id, i));
+        }
+        if resp.dragged() {
+            if let Some(i) = ui.data(|d| d.get_temp::<usize>(id)) {
+                if i < c.points.len() {
+                    c.points[i] = to_curve(pos);
+                    changed = true;
+                }
+            }
+        }
+        if resp.double_clicked() || resp.long_touched() {
+            if let Some(i) = nearest(pos, &c.points) {
+                if c.points.len() > 2 {
+                    c.points.remove(i);
+                    changed = true;
+                }
+            }
+        } else if resp.clicked() && nearest(pos, &c.points).is_none() {
+            c.points.push(to_curve(pos));
+            changed = true;
+        }
+    }
+    if resp.drag_stopped() {
+        c.points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        changed = true;
+    }
+    for q in &c.points {
+        p.circle(to_screen(*q), grab / 2.0, Color32::WHITE, egui::Stroke::new(1.0, Color32::BLACK));
+    }
+    if changed {
+        c.points.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    changed
+}
+
+fn window(title: &str) -> egui::Window<'_> {
+    egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+}
+
+fn ok_cancel(ui: &mut egui::Ui, ok: &str, touch: bool) -> (bool, bool) {
+    let size = vec2(110.0, if touch { 48.0 } else { 28.0 });
+    ui.add_space(8.0);
+    let mut r = (false, false);
+    ui.horizontal(|ui| {
+        r.0 = ui.add(egui::Button::new(RichText::new(ok).strong()).min_size(size)).clicked();
+        r.1 = ui.add(egui::Button::new("Cancel").min_size(size)).clicked();
+    });
+    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter)) && !ui.ctx().egui_wants_keyboard_input();
+    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    (r.0 || enter, r.1 || esc)
+}
+
+pub fn show(app: &mut App, ctx: &egui::Context) {
+    // "Auto levels" from the menu: computed and applied in one go
+    if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("auto-levels"))).is_some() {
+        if let Some(t) = app.tab() {
+            let levels = adjust::auto_levels(&t.doc.active_layer().pixels);
+            app.cancel_preview();
+            app.apply_effect(ctx, Effect::Adjust(Adjustment::Levels(levels)));
+        }
+    }
+    let Some(mut dialog) = app.dialog.take() else { return };
+    let touch = app.touch_mode;
+    let mut keep = true;
+    match &mut dialog {
+        Dialog::NewImage { w, h, bg } => {
+            window("New picture").show(ctx, |ui| {
+                egui::Grid::new("new").num_columns(2).show(ui, |ui| {
+                    ui.label("Width");
+                    ui.add(egui::DragValue::new(w).range(1..=30000).suffix(" px"));
+                    ui.end_row();
+                    ui.label("Height");
+                    ui.add(egui::DragValue::new(h).range(1..=30000).suffix(" px"));
+                    ui.end_row();
+                    ui.label("Preset");
+                    ui.horizontal_wrapped(|ui| {
+                        for (n, pw, ph) in [("HD", 1920, 1080), ("4K", 3840, 2160), ("Square", 2048, 2048), ("A4 300dpi", 2480, 3508), ("Instagram", 1080, 1350)] {
+                            if ui.button(n).clicked() {
+                                (*w, *h) = (pw, ph);
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Background");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(bg, Background::White, "White");
+                        ui.selectable_value(bg, Background::Black, "Black");
+                        ui.selectable_value(bg, Background::Transparent, "Transparent");
+                        ui.selectable_value(bg, Background::Primary, "Primary colour");
+                    });
+                    ui.end_row();
+                });
+                let (ok, cancel) = ok_cancel(ui, "Create", touch);
+                if ok {
+                    let c = match bg {
+                        Background::White => [255, 255, 255, 255],
+                        Background::Black => [0, 0, 0, 255],
+                        Background::Transparent => [0, 0, 0, 0],
+                        Background::Primary => app.primary,
+                    };
+                    app.new_document(*w, *h, c);
+                }
+                keep = !(ok || cancel);
+            });
+        }
+        Dialog::Resize { w, h, orig, keep: ratio, how } => {
+            window("Resize picture").show(ctx, |ui| {
+                let aspect = orig.0 as f64 / orig.1 as f64;
+                egui::Grid::new("resize").num_columns(2).show(ui, |ui| {
+                    ui.label("Width");
+                    if ui.add(egui::DragValue::new(w).range(1..=30000).suffix(" px")).changed() && *ratio {
+                        *h = ((*w as f64 / aspect).round() as u32).max(1);
+                    }
+                    ui.end_row();
+                    ui.label("Height");
+                    if ui.add(egui::DragValue::new(h).range(1..=30000).suffix(" px")).changed() && *ratio {
+                        *w = ((*h as f64 * aspect).round() as u32).max(1);
+                    }
+                    ui.end_row();
+                    ui.label("Percent");
+                    let mut pct = *w as f32 / orig.0 as f32 * 100.0;
+                    if ui.add(egui::DragValue::new(&mut pct).range(1.0..=1000.0).suffix("%").speed(1.0)).changed() {
+                        *w = ((orig.0 as f32 * pct / 100.0).round() as u32).max(1);
+                        *h = ((orig.1 as f32 * pct / 100.0).round() as u32).max(1);
+                    }
+                    ui.end_row();
+                    ui.label("");
+                    ui.checkbox(ratio, "Keep proportions");
+                    ui.end_row();
+                    ui.label("Quality");
+                    egui::ComboBox::from_id_salt("resample").selected_text(how.name()).show_ui(ui, |ui| {
+                        for r in Resample::ALL {
+                            ui.selectable_value(how, r, r.name());
+                        }
+                    });
+                    ui.end_row();
+                });
+                ui.label(RichText::new(format!("Was {} × {}", orig.0, orig.1)).weak());
+                let (ok, cancel) = ok_cancel(ui, "Resize", touch);
+                if ok && (*w, *h) != *orig {
+                    let (w, h, how) = (*w, *h, *how);
+                    app.edit_in_background(ctx, "Resize", move |d| transform::resize(d, w, h, how).map_err(|e| e.to_string()));
+                }
+                keep = !(ok || cancel);
+            });
+        }
+        Dialog::Canvas { w, h, orig, anchor } => {
+            window("Canvas size").show(ctx, |ui| {
+                egui::Grid::new("canvas").num_columns(2).show(ui, |ui| {
+                    ui.label("Width");
+                    ui.add(egui::DragValue::new(w).range(1..=30000).suffix(" px"));
+                    ui.end_row();
+                    ui.label("Height");
+                    ui.add(egui::DragValue::new(h).range(1..=30000).suffix(" px"));
+                    ui.end_row();
+                    ui.label("Keep the picture at");
+                    egui::Grid::new("anchor").spacing(vec2(2.0, 2.0)).show(ui, |ui| {
+                        for ay in 0..3u8 {
+                            for ax in 0..3u8 {
+                                let on = anchor.0 == ax && anchor.1 == ay;
+                                if ui.add(egui::Button::new(if on { "●" } else { "○" }).min_size(vec2(if touch { 40.0 } else { 24.0 }, if touch { 40.0 } else { 24.0 }))).clicked() {
+                                    *anchor = Anchor(ax, ay);
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    });
+                    ui.end_row();
+                });
+                ui.label(RichText::new("New area of the bottom layer is filled with the secondary colour.").weak());
+                let (ok, cancel) = ok_cancel(ui, "Change", touch);
+                if ok && (*w, *h) != *orig {
+                    let (w, h, a, fill) = (*w, *h, *anchor, app.secondary);
+                    app.edit_in_background(ctx, "Canvas size", move |d| transform::canvas_size(d, w, h, a, fill).map_err(|e| e.to_string()));
+                }
+                keep = !(ok || cancel);
+            });
+        }
+        Dialog::Rotate { degrees, expand } => {
+            window("Rotate").show(ctx, |ui| {
+                ui.add(egui::Slider::new(degrees, -180.0..=180.0).suffix("°").step_by(0.1));
+                ui.horizontal(|ui| {
+                    for d in [-90.0, -45.0, -1.0, -0.1, 0.1, 1.0, 45.0, 90.0] {
+                        if ui.button(format!("{d:+}")).clicked() {
+                            *degrees = (*degrees + d).clamp(-180.0, 180.0);
+                        }
+                    }
+                });
+                ui.checkbox(expand, "Enlarge the canvas to fit (otherwise corners are cut off)");
+                let (ok, cancel) = ok_cancel(ui, "Rotate", touch);
+                if ok && *degrees != 0.0 {
+                    let (deg, ex, fill) = (*degrees, *expand, app.secondary);
+                    app.edit_in_background(ctx, "Rotate", move |d| transform::rotate(d, deg, ex, fill).map_err(|e| e.to_string()));
+                }
+                keep = !(ok || cancel);
+            });
+        }
+        Dialog::Feather(r) => {
+            window("Feather selection").show(ctx, |ui| {
+                ui.add(egui::Slider::new(r, 0.5..=200.0).suffix(" px").logarithmic(true));
+                let (ok, cancel) = ok_cancel(ui, "Feather", touch);
+                if ok {
+                    let r = *r;
+                    app.edit_in_background(ctx, "Feather", move |d| {
+                        let s = d.selection.clone().ok_or("Nothing is selected.")?;
+                        d.selection = Some(Arc::new(selection::feather(&s, r)));
+                        Ok(())
+                    });
+                }
+                keep = !(ok || cancel);
+            });
+        }
+        Dialog::Grow(n) => {
+            window("Grow or shrink selection").show(ctx, |ui| {
+                ui.add(egui::Slider::new(n, -100..=100).suffix(" px"));
+                let (ok, cancel) = ok_cancel(ui, "Change", touch);
+                if ok && *n != 0 {
+                    let n = *n;
+                    app.edit_in_background(ctx, if n > 0 { "Grow selection" } else { "Shrink selection" }, move |d| {
+                        let s = d.selection.clone().ok_or("Nothing is selected.")?;
+                        let g = selection::grow(&s, n);
+                        d.selection = (!g.as_raw().iter().all(|&v| v == 0)).then(|| Arc::new(g));
+                        Ok(())
+                    });
+                }
+                keep = !(ok || cancel);
+            });
+        }
+        Dialog::Effect { effect, sent, preview } => {
+            let title = effect.name().to_string();
+            let mut ok = false;
+            let mut cancel = false;
+            egui::Window::new(title).collapsible(false).resizable(false).default_pos(ctx.content_rect().right_top() + vec2(-420.0, 90.0)).show(ctx, |ui| {
+                effect_settings(ui, effect, touch);
+                ui.horizontal(|ui| {
+                    ui.checkbox(preview, "Preview");
+                    if ui.button("Reset").clicked() {
+                        *effect = match effect {
+                            Effect::Adjust(a) => Effect::Adjust(reset_adjust(a)),
+                            Effect::Filter(f) => Effect::Filter(reset_filter(f)),
+                        };
+                    }
+                    if app.preview_job.is_some() {
+                        ui.spinner();
+                    }
+                });
+                if app.tab().is_some_and(|t| t.doc.selection.is_some()) {
+                    ui.label(RichText::new("Applies inside the selection.").weak());
+                }
+                (ok, cancel) = ok_cancel(ui, "Apply", touch);
+            });
+            if ok {
+                app.apply_effect(ctx, effect.clone());
+                keep = false;
+            } else if cancel {
+                app.cancel_preview();
+                keep = false;
+            } else if *preview {
+                // send the newest settings once the previous preview is done (so slider drags don't pile up work)
+                if sent.as_ref() != Some(effect) && app.preview_job.is_none() {
+                    *sent = Some(effect.clone());
+                    app.request_preview(ctx, effect.clone());
+                }
+            } else if sent.is_some() {
+                *sent = None;
+                app.cancel_preview();
+            }
+        }
+        Dialog::Text { x, y, text: body } => {
+            let fonts = app.fonts.get_or_insert_with(text::system_fonts).clone();
+            window("Add text").show(ctx, |ui| {
+                ui.add(egui::TextEdit::multiline(body).desired_rows(3).desired_width(360.0).hint_text("Type here"));
+                let st = &mut app.settings.text;
+                egui::Grid::new("text").num_columns(2).show(ui, |ui| {
+                    ui.label("Font");
+                    let current = app.settings.font.as_ref().map_or("Built-in (Ubuntu Light)".to_string(), |f| f.0.clone());
+                    egui::ComboBox::from_id_salt("font").selected_text(current).height(400.0).show_ui(ui, |ui| {
+                        if ui.selectable_label(app.settings.font.is_none(), "Built-in (Ubuntu Light)").clicked() {
+                            app.settings.font = None;
+                        }
+                        for f in &fonts {
+                            if ui.selectable_label(app.settings.font.as_ref().is_some_and(|c| c.1 == f.1), &f.0).clicked() {
+                                app.settings.font = Some(f.clone());
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Size");
+                    ui.add(egui::Slider::new(&mut st.size, 4.0..=1000.0).logarithmic(true).suffix(" px"));
+                    ui.end_row();
+                    ui.label("Line spacing");
+                    ui.add(egui::Slider::new(&mut st.line_spacing, 0.5..=3.0));
+                    ui.end_row();
+                    ui.label("Letter spacing");
+                    ui.add(egui::Slider::new(&mut st.letter_spacing, -20.0..=100.0).suffix(" px"));
+                    ui.end_row();
+                    ui.label("Align");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut st.align, Align::Left, "Left");
+                        ui.selectable_value(&mut st.align, Align::Center, "Centre");
+                        ui.selectable_value(&mut st.align, Align::Right, "Right");
+                    });
+                    ui.end_row();
+                });
+                ui.label(RichText::new("Uses the primary colour. The text goes on a new layer you can move.").weak());
+                let (ok, cancel) = ok_cancel(ui, "Add", touch);
+                if ok && !body.trim().is_empty() {
+                    let font = match &app.settings.font {
+                        Some((_, p)) => text::load_font(p),
+                        None => Ok(text::builtin_font()),
+                    };
+                    match font {
+                        Ok(font) => {
+                            let mut style = app.settings.text.clone();
+                            style.color = app.primary;
+                            let (tx, ty, s) = (*x, *y, body.clone());
+                            let name: String = s.lines().next().unwrap_or("Text").chars().take(24).collect();
+                            app.edit("Text", |d| {
+                                let mut img = RgbaImage::new(d.width, d.height);
+                                text::draw(&mut img, &font, &s, tx, ty, &style);
+                                d.add_layer(Layer::new(name, img));
+                                Ok(true)
+                            });
+                        }
+                        Err(e) => app.error(e),
+                    }
+                }
+                keep = !(ok || cancel);
+            });
+        }
+        Dialog::RenameLayer(name) => {
+            window("Rename layer").show(ctx, |ui| {
+                let r = ui.text_edit_singleline(name);
+                r.request_focus();
+                let (ok, cancel) = ok_cancel(ui, "Rename", touch);
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ok || enter) && !name.trim().is_empty() {
+                    let n = name.trim().to_string();
+                    app.edit("Rename layer", |d| {
+                        d.active_layer_mut().name = n;
+                        Ok(true)
+                    });
+                }
+                keep = !(ok || cancel || enter);
+            });
+        }
+        Dialog::JpegQuality(path) => {
+            window("JPEG quality").show(ctx, |ui| {
+                ui.add(egui::Slider::new(&mut app.export.jpeg_quality, 1..=100));
+                ui.label(RichText::new("90 is a good balance. JPEG has no transparency: see-through areas become white.").weak());
+                let (ok, cancel) = ok_cancel(ui, "Export", touch);
+                if ok {
+                    app.write(ctx, path.clone(), false);
+                }
+                keep = !(ok || cancel);
+            });
+        }
+        Dialog::Recover(files) => {
+            window("Recover unsaved work").show(ctx, |ui| {
+                ui.label("Brightwork didn't close properly last time. These were autosaved:");
+                for (name, _) in files.iter() {
+                    ui.label(format!("• {name}"));
+                }
+                let size = vec2(150.0, if touch { 48.0 } else { 28.0 });
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("Open them").strong()).min_size(size)).clicked() {
+                        for (_, p) in files.iter() {
+                            app.open_path(ctx, p.clone());
+                        }
+                        keep = false;
+                    }
+                    if ui.add(egui::Button::new("Discard").min_size(size)).clicked() {
+                        for (_, p) in files.iter() {
+                            let _ = std::fs::remove_file(p);
+                        }
+                        keep = false;
+                    }
+                });
+            });
+        }
+        Dialog::Help => {
+            window("Touch and keyboard shortcuts").show(ctx, |ui| {
+                egui::Grid::new("help").striped(true).show(ui, |ui| {
+                    for (a, b) in [
+                        ("Pinch", "Zoom"),
+                        ("Two-finger drag", "Pan"),
+                        ("Two-finger tap", "Undo"),
+                        ("Three-finger tap", "Redo"),
+                        ("Pen", "Pressure changes brush size (set under Pen)"),
+                        ("Long-press a swatch", "Set the secondary colour"),
+                        ("Long-press a layer", "Rename it"),
+                        ("Mouse wheel / Ctrl+scroll", "Zoom around the pointer"),
+                        ("Space+drag, middle drag", "Pan"),
+                        ("Ctrl+Z / Ctrl+Y", "Undo / redo"),
+                        ("Ctrl+O, Ctrl+S, Ctrl+E", "Open, save project, export"),
+                        ("Ctrl+A, Ctrl+D, Ctrl+Shift+I", "Select all, deselect, invert"),
+                        ("Ctrl+C, Ctrl+X, Ctrl+V", "Copy, cut, paste as layer"),
+                        ("Ctrl+J, Ctrl+Shift+N", "Duplicate layer, new layer"),
+                        ("[ and ]", "Brush size"),
+                        ("Ctrl+0, Ctrl+1", "Fit, 100%"),
+                        ("Shift while dragging", "Square/circle selection, 45° gradient, keep crop shape"),
+                        ("Alt+click (clone stamp)", "Set the clone source"),
+                        ("Tool keys", "H M E L W C B X S G D I T V"),
+                    ] {
+                        ui.label(RichText::new(a).strong());
+                        ui.label(b);
+                        ui.end_row();
+                    }
+                });
+                keep = !ui.button("Close").clicked() && !ui.input(|i| i.key_pressed(egui::Key::Escape));
+            });
+        }
+        Dialog::About => {
+            window("About Brightwork").show(ctx, |ui| {
+                ui.heading("Brightwork");
+                ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                ui.label("A layered photo editor written in Rust.");
+                ui.label(RichText::new("Built-in font: Ubuntu Light (Ubuntu Font Licence).").weak());
+                keep = !ui.button("Close").clicked() && !ui.input(|i| i.key_pressed(egui::Key::Escape));
+            });
+        }
+    }
+    if keep && app.dialog.is_none() {
+        app.dialog = Some(dialog);
+    }
+}
+
+fn reset_adjust(a: &Adjustment) -> Adjustment {
+    use adjust::*;
+    match a {
+        Adjustment::BrightnessContrast(_) => Adjustment::BrightnessContrast(Default::default()),
+        Adjustment::Exposure(_) => Adjustment::Exposure(Default::default()),
+        Adjustment::Levels(_) => Adjustment::Levels(Default::default()),
+        Adjustment::Curves(_) => Adjustment::Curves(Default::default()),
+        Adjustment::HueSaturation(_) => Adjustment::HueSaturation(Default::default()),
+        Adjustment::Vibrance(_) => Adjustment::Vibrance(Default::default()),
+        Adjustment::ColorBalance(_) => Adjustment::ColorBalance(Default::default()),
+        Adjustment::WhiteBalance(_) => Adjustment::WhiteBalance(Default::default()),
+        Adjustment::ShadowsHighlights(_) => Adjustment::ShadowsHighlights(Default::default()),
+        Adjustment::BlackWhite(_) => Adjustment::BlackWhite(BlackWhite::default()),
+        Adjustment::Threshold(_) => Adjustment::Threshold(Default::default()),
+        Adjustment::Posterize(_) => Adjustment::Posterize(Default::default()),
+        Adjustment::Sepia(_) => Adjustment::Sepia(Default::default()),
+        Adjustment::ChannelMixer(_) => Adjustment::ChannelMixer(Default::default()),
+        other => other.clone(),
+    }
+}
+
+fn reset_filter(f: &Filter) -> Filter {
+    use filter::*;
+    match f {
+        Filter::GaussianBlur(_) => Filter::GaussianBlur(Default::default()),
+        Filter::BoxBlur(_) => Filter::BoxBlur(Default::default()),
+        Filter::MotionBlur(_) => Filter::MotionBlur(Default::default()),
+        Filter::RadialZoomBlur(_) => Filter::RadialZoomBlur(Default::default()),
+        Filter::UnsharpMask(_) => Filter::UnsharpMask(Default::default()),
+        Filter::Sharpen(_) => Filter::Sharpen(Default::default()),
+        Filter::Median(_) => Filter::Median(Default::default()),
+        Filter::AddNoise(_) => Filter::AddNoise(Default::default()),
+        Filter::Emboss(_) => Filter::Emboss(Default::default()),
+        Filter::Pixelate(_) => Filter::Pixelate(Default::default()),
+        Filter::Vignette(_) => Filter::Vignette(Default::default()),
+        Filter::Clarity(_) => Filter::Clarity(Default::default()),
+        Filter::Dehaze(_) => Filter::Dehaze(Default::default()),
+        Filter::Glow(_) => Filter::Glow(Default::default()),
+        other => other.clone(),
+    }
+}
+
+/// "Save changes?" for tabs that are closing (one at a time).
+pub fn closing_prompt(app: &mut App, ctx: &egui::Context) {
+    let Some(&slot) = app.closing.first() else { return };
+    let Some(i) = app.tabs.iter().position(|t| t.slot == slot) else {
+        app.closing.remove(0);
+        return;
+    };
+    if app.jobs.iter().any(|j| j.label.starts_with("Saving")) {
+        return; // a save for it is running; wait
+    }
+    app.current = i;
+    let title = app.tabs[i].title.clone();
+    let touch = app.touch_mode;
+    window("Save changes?").show(ctx, |ui| {
+        ui.label(format!("“{title}” has changes that haven't been saved."));
+        let size = vec2(130.0, if touch { 48.0 } else { 28.0 });
+        ui.horizontal(|ui| {
+            if ui.add(egui::Button::new(RichText::new("Save").strong()).min_size(size)).clicked() && !app.save(ctx, false) {
+                app.cancel_window_close();
+            }
+            if ui.add(egui::Button::new("Don't save").min_size(size)).clicked() {
+                app.drop_tab(slot);
+            }
+            if ui.add(egui::Button::new("Cancel").min_size(size)).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                app.cancel_window_close();
+            }
+        });
+    });
+}
