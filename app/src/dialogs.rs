@@ -345,9 +345,13 @@ fn effect_settings(ui: &mut egui::Ui, e: &mut Effect, touch: bool) -> bool {
 /// Drag points to shape the curve; tap empty space to add a point; double-tap (or long-press) a point to remove it.
 fn curve_editor(ui: &mut egui::Ui, c: &mut adjust::Curves, touch: bool) -> bool {
     let side = if touch { 300.0 } else { 256.0 };
-    let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click_and_drag());
-    let p = ui.painter_at(rect);
-    p.rect_filled(rect, 2.0, Color32::from_gray(25));
+    let grab = if touch { 22.0 } else { 9.0 };
+    let (outer, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click_and_drag());
+    let p = ui.painter_at(outer);
+    p.rect_filled(outer, 2.0, Color32::from_gray(25));
+    // the graph sits inside a margin so the handles at 0 and 1 are fully visible and grabbable
+    let rect = outer.shrink(grab / 2.0 + 1.0);
+    p.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, Color32::from_gray(60)), egui::StrokeKind::Outside);
     for i in 1..4 {
         let f = i as f32 / 4.0;
         p.vline(rect.left() + rect.width() * f, rect.y_range(), egui::Stroke::new(1.0, Color32::from_gray(55)));
@@ -359,7 +363,6 @@ fn curve_editor(ui: &mut egui::Ui, c: &mut adjust::Curves, touch: bool) -> bool 
     let lut = c.lut();
     let line: Vec<egui::Pos2> = (0..256).map(|i| to_screen((i as f32 / 255.0, lut[i] as f32 / 255.0))).collect();
     p.add(egui::Shape::line(line, egui::Stroke::new(2.0, Color32::WHITE)));
-    let grab = if touch { 22.0 } else { 9.0 };
     let id = ui.scope_id().with("curve-drag");
     let mut changed = false;
     if c.points.is_empty() {

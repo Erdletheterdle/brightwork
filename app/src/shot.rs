@@ -98,7 +98,7 @@ impl App {
             let path = shot.path.clone();
             let c2 = ctx.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
-                let size = img.size();
+                let size = img.resolution();
                 let bytes: Vec<u8> = img.pixels().iter().flat_map(|p| p.to_array()).collect();
                 if let Some(buf) = image::RgbaImage::from_raw(size[0] as u32, size[1] as u32, bytes) {
                     let _ = buf.save(&path);

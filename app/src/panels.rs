@@ -343,7 +343,8 @@ pub fn top_bar(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let touch = app.touch_mode;
     egui::Panel::top("options").show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        // one row; when it doesn't fit it scrolls sideways (drag with a finger, or shift+wheel)
+        egui::ScrollArea::horizontal().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| ui.horizontal(|ui| {
             if icon_button(ui, Action::Open, true, "Open (Ctrl+O)", touch) {
                 app.open_dialog(&ctx);
             }
@@ -379,7 +380,7 @@ pub fn top_bar(app: &mut App, ui: &mut egui::Ui) {
             if has {
                 tool_options(app, ui);
             }
-        });
+        }));
     });
 }
 
@@ -490,11 +491,20 @@ fn tool_options(app: &mut App, ui: &mut egui::Ui) {
 
 pub fn tool_bar(app: &mut App, ui: &mut egui::Ui) {
     let touch = app.touch_mode;
-    let side = if touch { 56.0 } else { 34.0 };
-    egui::Panel::left("tools").resizable(false).exact_size(side * 2.0 + 20.0).show(ui, |ui| {
-        ui.add_space(6.0);
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Grid::new("toolgrid").spacing(vec2(4.0, 4.0)).show(ui, |ui| {
+    // Size the buttons so tools, colours and swatches fit the window height:
+    // 7 rows of tools, two colour wells, a button row and 4 rows of swatches ≈ 12 × side, plus spacing.
+    let gaps = ui.spacing().item_spacing.y * 6.0 + 60.0;
+    let fit = (ui.available_height() - gaps) / 13.6;
+    let side = (if touch { 56.0_f32 } else { 34.0 }).min(fit).max(28.0).round();
+    // fixed small margins so the width is exactly two buttons wide, whatever the touch style's spacing is
+    let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::same(6));
+    egui::Panel::left("tools").resizable(false).frame(frame).exact_size(side * 2.0 + 4.0 + 12.0 + 6.0).show(ui, |ui| {
+        // the scroll bar floats over the edge instead of taking width (only shown when the window is very short)
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::floating();
+        ui.add_space(6.0)
+;
+        egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded).show(ui, |ui| {
+            egui::Grid::new(("toolgrid", side as i32)).spacing(vec2(4.0, 4.0)).min_col_width(side).min_row_height(side).show(ui, |ui| {
                 for (i, t) in Tool::ALL.iter().enumerate() {
                     let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
                     let selected = app.tool == *t;
@@ -526,21 +536,33 @@ pub fn tool_bar(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn colors(app: &mut App, ui: &mut egui::Ui, side: f32) {
-    ui.vertical_centered(|ui| {
-        ui.spacing_mut().interact_size = vec2(side * 1.4, side * 0.8);
+    // primary and secondary side by side, then swap / black-and-white under them
+    ui.spacing_mut().interact_size = vec2(side - 4.0, side * 0.75);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
         ui.color_edit_button_srgba_unmultiplied(&mut app.primary).on_hover_text("Primary colour (brush, fill, text)");
-        ui.color_edit_button_srgba_unmultiplied(&mut app.secondary).on_hover_text("Secondary colour (right-click, gradient end)");
-        ui.spacing_mut().interact_size = vec2(side * 0.6, side * 0.6);
-        ui.horizontal(|ui| {
-            if ui.button("⇅").on_hover_text("Swap colours").clicked() {
-                std::mem::swap(&mut app.primary, &mut app.secondary);
-            }
-            if ui.button("◐").on_hover_text("Black and white").clicked() {
-                app.primary = [0, 0, 0, 255];
-                app.secondary = [255, 255, 255, 255];
-            }
-        });
+        ui.color_edit_button_srgba_unmultiplied(&mut app.secondary).on_hover_text("Secondary colour (gradient end, canvas fill)");
     });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        // drawn by hand: the touch style's minimum button size would make these wider than the column
+        let size = vec2(side - 2.0, side * 0.6);
+        let mut small = |ui: &mut egui::Ui, glyph: &str, tip: &str| {
+            let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+            let v = ui.style().interact(&resp);
+            ui.painter().rect_filled(rect, 4.0, v.bg_fill);
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(size.y * 0.55), v.text_color());
+            resp.on_hover_text(tip).clicked()
+        };
+        if small(ui, "⇅", "Swap colours") {
+            std::mem::swap(&mut app.primary, &mut app.secondary);
+        }
+        if small(ui, "◐", "Black and white") {
+            app.primary = [0, 0, 0, 255];
+            app.secondary = [255, 255, 255, 255];
+        }
+    });
+    ui.add_space(4.0);
     // quick swatches: big targets for fingers
     let swatches: [[u8; 4]; 12] = [
         [0, 0, 0, 255],
@@ -556,8 +578,8 @@ fn colors(app: &mut App, ui: &mut egui::Ui, side: f32) {
         [230, 90, 160, 255],
         [120, 75, 40, 255],
     ];
-    let cell = side * 0.62;
-    egui::Grid::new("swatches").spacing(vec2(3.0, 3.0)).show(ui, |ui| {
+    let cell = (side * 2.0 - 6.0) / 3.0;
+    egui::Grid::new(("swatches", side as i32)).spacing(vec2(3.0, 3.0)).min_col_width(cell).show(ui, |ui| {
         for (i, c) in swatches.iter().enumerate() {
             let (rect, resp) = ui.allocate_exact_size(vec2(cell, cell), Sense::click());
             ui.painter().rect_filled(rect, 3.0, Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]));
@@ -784,6 +806,7 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
 
 pub fn tab_strip(app: &mut App, ui: &mut egui::Ui) {
     let mut close = None;
+    let touch = app.touch_mode;
     ui.horizontal(|ui| {
         ui.add_space(4.0);
         for (i, t) in app.tabs.iter().enumerate() {
@@ -791,7 +814,17 @@ pub fn tab_strip(app: &mut App, ui: &mut egui::Ui) {
             if ui.selectable_label(i == app.current, label).clicked() {
                 app.current = i;
             }
-            if ui.small_button("×").on_hover_text("Close").clicked() {
+            let size = if touch { 40.0 } else { 20.0 };
+            let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+            let c = if resp.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() };
+            if resp.hovered() {
+                ui.painter().rect_filled(rect, 4.0, ui.visuals().widgets.hovered.bg_fill);
+            }
+            let r = size * 0.2;
+            let st = egui::Stroke::new(1.6, c);
+            ui.painter().line_segment([rect.center() + vec2(-r, -r), rect.center() + vec2(r, r)], st);
+            ui.painter().line_segment([rect.center() + vec2(-r, r), rect.center() + vec2(r, -r)], st);
+            if resp.on_hover_text("Close").clicked() {
                 close = Some(t.slot);
             }
             ui.add_space(6.0);
