@@ -4,8 +4,12 @@ A layered photo editor for Windows, written in Rust. Built for both mouse and to
 
 ## What it does
 
-- **Layers**: opacity, 18 blend modes, masks, lock and hide, merge and flatten.
-- **Tools**: brush, eraser, clone stamp, fill, gradient, eyedropper and text. Rectangle, ellipse, lasso and magic-wand selections, with feathering. Also crop and move.
+- **Layers**: opacity, 18 blend modes, masks you can paint on, clipping masks, lock and hide, merge and flatten.
+- **Adjustment layers**: non-destructive levels, curves, hue and saturation, gradient map, photo filter and more, each limited by its own mask.
+- **Layer styles**: drop shadow, outer and inner glow, inner shadow, outline and colour overlay, all live.
+- **Free transform** (Ctrl+T): move, scale and rotate a layer or a selection with handles, or with two fingers.
+- **Tools**: brush, eraser, clone stamp, spot healing, retouch (dodge, burn, sponge, smudge, blur, sharpen), fill, gradient, shapes, eyedropper and text. Rectangle, ellipse, lasso, magic-wand and colour-range selections, with feathering. Also crop and move.
+- **Content-aware fill**: select something and remove it; the gap is rebuilt from its surroundings.
 - **Adjustments, with live preview**: levels, curves, exposure, hue and saturation, vibrance, white balance, colour balance, shadows and highlights, black and white, channel mixer and more.
 - **Filters**: blurs (Gaussian, box, motion, zoom), unsharp mask, clarity, dehaze, noise, emboss, pixelate, vignette and glow.
 - **Image**: resize (Lanczos), canvas size, rotate by any angle, flip.
