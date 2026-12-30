@@ -114,6 +114,10 @@ pub fn menu_bar(app: &mut App, ui: &mut egui::Ui) {
                         app.redo();
                     }
                     ui.separator();
+                    if ui.button("Free transform (Ctrl+T)").clicked() {
+                        app.start_free_transform(ui.ctx());
+                    }
+                    ui.separator();
                     if ui.button("Cut").clicked() {
                         app.cut();
                     }
@@ -424,6 +428,10 @@ fn select_mode(ui: &mut egui::Ui, mode: &mut Combine) {
 }
 
 fn tool_options(app: &mut App, ui: &mut egui::Ui) {
+    if app.transforming() {
+        crate::freetransform::options(app, ui);
+        return;
+    }
     ui.label(RichText::new(app.tool.name()).strong());
     let s = &mut app.settings;
     match app.tool {

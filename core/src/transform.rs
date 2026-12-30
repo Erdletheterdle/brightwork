@@ -283,9 +283,178 @@ pub fn offset_layer(doc: &mut Document, dx: i64, dy: i64) {
     l.pixels = Arc::new(out);
 }
 
+/// Where free-transformed content goes: scaled about its centre, rotated, and centred at (cx, cy).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    pub cx: f32,
+    pub cy: f32,
+    pub sx: f32,
+    pub sy: f32,
+    pub angle_deg: f32,
+}
+
+impl Placement {
+    /// Content left exactly where it is.
+    pub fn identity(from: Rect) -> Self {
+        Placement { cx: from.x as f32 + from.w as f32 / 2.0, cy: from.y as f32 + from.h as f32 / 2.0, sx: 1.0, sy: 1.0, angle_deg: 0.0 }
+    }
+
+    /// The four corners of `from` after placement (top-left, top-right, bottom-right, bottom-left), canvas coordinates.
+    pub fn corners(&self, from: Rect) -> [(f32, f32); 4] {
+        let (hw, hh) = (from.w as f32 / 2.0 * self.sx, from.h as f32 / 2.0 * self.sy);
+        let (s, c) = self.angle_deg.to_radians().sin_cos();
+        [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)].map(|(x, y)| (self.cx + x * c - y * s, self.cy + x * s + y * c))
+    }
+
+    pub fn is_identity(&self, from: Rect) -> bool {
+        let i = Placement::identity(from);
+        (self.cx - i.cx).abs() < 0.01 && (self.cy - i.cy).abs() < 0.01 && (self.sx - 1.0).abs() < 1e-4 && (self.sy - 1.0).abs() < 1e-4 && self.angle_deg.abs() < 1e-3
+    }
+}
+
+/// Bounding box of the pixels that aren't fully transparent (weighted by `mask` when given).
+pub fn content_bounds(img: &RgbaImage, mask: Option<&GrayImage>) -> Option<Rect> {
+    let (w, h) = img.dimensions();
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+    for y in 0..h {
+        for x in 0..w {
+            let a = img.as_raw()[((y * w + x) * 4 + 3) as usize];
+            let m = mask.map_or(255, |m| m.as_raw()[(y * w + x) as usize]);
+            if a > 0 && m > 0 {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    (x0 != u32::MAX).then(|| Rect::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1))
+}
+
+/// Draw `src` (the `from` part of it) onto a new w×h transparent image at placement `p`.
+/// Shrinking by more than half is pre-scaled with Lanczos first so it doesn't alias.
+pub fn place(src: &RgbaImage, from: Rect, p: &Placement, w: u32, h: u32) -> RgbaImage {
+    let mut piece = imageops::crop_imm(src, from.x, from.y, from.w, from.h).to_image();
+    let (mut sx, mut sy) = (p.sx, p.sy);
+    let (fw, fh) = (from.w as f32, from.h as f32);
+    if sx.abs() < 0.5 || sy.abs() < 0.5 {
+        let nw = ((fw * sx.abs().min(1.0) * 2.0).round() as u32).clamp(1, from.w);
+        let nh = ((fh * sy.abs().min(1.0) * 2.0).round() as u32).clamp(1, from.h);
+        piece = resize_rgba(&piece, nw, nh, Resample::Lanczos);
+        sx *= fw / nw as f32;
+        sy *= fh / nh as f32;
+    }
+    let (pw, ph) = (piece.width() as f32, piece.height() as f32);
+    let (s, c) = p.angle_deg.to_radians().sin_cos();
+    let mut out = RgbaImage::new(w, h);
+    out.as_mut().par_chunks_mut(w as usize * 4).enumerate().for_each(|(y, row)| {
+        for x in 0..w as usize {
+            let (dx, dy) = (x as f32 + 0.5 - p.cx, y as f32 + 0.5 - p.cy);
+            // undo rotation, then scale
+            let (rx, ry) = (c * dx + s * dy, -s * dx + c * dy);
+            let (u, v) = (rx / sx + pw / 2.0 - 0.5, ry / sy + ph / 2.0 - 0.5);
+            if u < -1.0 || v < -1.0 || u > pw || v > ph {
+                continue;
+            }
+            let a = sample(&piece, u, v);
+            if a[3] > 0.0 {
+                row[x * 4..x * 4 + 4].copy_from_slice(&[(a[0] / a[3]).round() as u8, (a[1] / a[3]).round() as u8, (a[2] / a[3]).round() as u8, (a[3] * 255.0).round() as u8]);
+            }
+        }
+    });
+    out
+}
+
+/// Split the active layer into what moves (inside the selection, or everything) and what stays.
+pub fn lift(pixels: &RgbaImage, selection: Option<&GrayImage>) -> (RgbaImage, RgbaImage) {
+    match selection {
+        None => (pixels.clone(), RgbaImage::new(pixels.width(), pixels.height())),
+        Some(sel) => {
+            let mut moving = pixels.clone();
+            let mut rest = pixels.clone();
+            for ((m, r), s) in moving.pixels_mut().zip(rest.pixels_mut()).zip(sel.as_raw()) {
+                m.0[3] = ((m.0[3] as u32 * *s as u32 + 127) / 255) as u8;
+                r.0[3] = ((r.0[3] as u32 * (255 - *s) as u32 + 127) / 255) as u8;
+            }
+            (moving, rest)
+        }
+    }
+}
+
+/// Free transform of the active layer (inside the selection, if any): move, scale and rotate.
+pub fn free_transform(doc: &mut Document, from: Rect, p: &Placement) {
+    let (w, h) = (doc.width, doc.height);
+    let sel = doc.selection.clone();
+    let l = doc.active_layer_mut();
+    if l.is_adjustment() {
+        return;
+    }
+    let (moving, mut rest) = lift(&l.pixels, sel.as_deref());
+    let placed = place(&moving, from, p, w, h);
+    for (r, t) in rest.pixels_mut().zip(placed.pixels()) {
+        r.0 = crate::blend::composite_pixel(r.0, t.0, 1.0, crate::blend::BlendMode::Normal);
+    }
+    l.pixels = Arc::new(rest);
+    // a selection moves with what it selected
+    if let Some(s) = sel {
+        let as_rgba = RgbaImage::from_fn(w, h, |x, y| Rgba([255, 255, 255, s.get_pixel(x, y).0[0]]));
+        let moved = place(&as_rgba, from, p, w, h);
+        doc.selection = Some(Arc::new(GrayImage::from_fn(w, h, |x, y| Luma([moved.get_pixel(x, y).0[3]]))));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_transform_moves_scales_and_rotates() {
+        let mut d = Document::new(40, 40, [0, 0, 0, 0]).unwrap();
+        for y in 10..20 {
+            for x in 10..20 {
+                d.layers[0].pixels_mut().put_pixel(x, y, Rgba([255, 0, 0, 255]));
+            }
+        }
+        let from = content_bounds(&d.layers[0].pixels, None).unwrap();
+        assert_eq!(from, Rect::new(10, 10, 10, 10));
+        let mut p = Placement::identity(from);
+        assert!(p.is_identity(from));
+        p.cx += 10.0;
+        p.sx = 2.0;
+        p.sy = 2.0;
+        free_transform(&mut d, from, &p);
+        let b = content_bounds(&d.layers[0].pixels, None).unwrap();
+        assert!((b.x as i32 - 15).abs() <= 1 && (b.w as i32 - 20).abs() <= 2 && (b.y as i32 - 5).abs() <= 1, "{b:?}");
+        assert_eq!(d.layers[0].pixels.get_pixel(25, 15).0, [255, 0, 0, 255]);
+        assert_eq!(d.layers[0].pixels.get_pixel(12, 12).0[3], 0, "old spot is cleared");
+        // a 90° turn of a 20×10 bar gives a 10×20 bar
+        let mut d = Document::new(40, 40, [0, 0, 0, 0]).unwrap();
+        for y in 15..25 {
+            for x in 10..30 {
+                d.layers[0].pixels_mut().put_pixel(x, y, Rgba([0, 255, 0, 255]));
+            }
+        }
+        let from = content_bounds(&d.layers[0].pixels, None).unwrap();
+        let mut p = Placement::identity(from);
+        p.angle_deg = 90.0;
+        free_transform(&mut d, from, &p);
+        let b = content_bounds(&d.layers[0].pixels, None).unwrap();
+        assert!((b.w as i32 - 10).abs() <= 2 && (b.h as i32 - 20).abs() <= 2, "{b:?}");
+    }
+
+    #[test]
+    fn free_transform_with_selection_only_moves_the_selected_part() {
+        let mut d = Document::new(20, 10, [0, 0, 255, 255]).unwrap();
+        d.selection = Some(Arc::new(crate::selection::rect(20, 10, Rect::new(0, 0, 5, 10))));
+        let from = Rect::new(0, 0, 5, 10);
+        let mut p = Placement::identity(from);
+        p.cx += 10.0;
+        free_transform(&mut d, from, &p);
+        assert_eq!(d.layers[0].pixels.get_pixel(2, 5).0[3], 0, "lifted area is now empty");
+        assert_eq!(d.layers[0].pixels.get_pixel(12, 5).0, [0, 0, 255, 255]);
+        assert_eq!(d.layers[0].pixels.get_pixel(7, 5).0, [0, 0, 255, 255], "unselected part stayed");
+        assert_eq!(d.selection.as_ref().unwrap().get_pixel(12, 5).0[0], 255, "the selection moved too");
+    }
 
     fn doc_with_marker() -> Document {
         let mut d = Document::new(4, 2, [0, 0, 0, 255]).unwrap();

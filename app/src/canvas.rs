@@ -82,6 +82,7 @@ pub enum Interaction {
     Crop { rect: [f32; 4], drag: Option<(CropHandle, Vec2, [f32; 4])> },
     Moving { start: Vec2, original: Arc<RgbaImage>, offset: (i64, i64), shown: (i64, i64) },
     Gradient { from: Vec2, to: Vec2 },
+    Transform(Box<crate::freetransform::FreeTransform>),
 }
 
 fn checker(ctx: &egui::Context) -> egui::TextureId {
@@ -141,7 +142,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     // ---- multi-touch: pinch zoom, two-finger pan, two/three-finger taps ----
     let touch = touch_info(&ctx);
-    if let Some(mt) = ctx.multi_touch().filter(|m| m.num_touches >= 2) {
+    if matches!(tab.interaction, Interaction::Transform(_)) {
+        crate::freetransform::input(tab, &ctx, &response, touch_mode);
+    } else if let Some(mt) = ctx.multi_touch().filter(|m| m.num_touches >= 2) {
         if !matches!(tab.interaction, Interaction::Gesture { .. }) {
             cancel_interaction(tab);
             tab.interaction = Interaction::Gesture { started: ctx.input(|i| i.time), max_touches: mt.num_touches, moved: 0.0 };
@@ -207,7 +210,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             if !response.dragged() {
                 tab.interaction = Interaction::None;
             }
-        } else {
+        } else if !app.transforming() {
             tool_input(app, &ctx, &response, pressure, secondary);
         }
     }
@@ -238,10 +241,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     draw_selection(tab, &painter, &ctx);
     draw_interaction(tab, &painter, touch_mode);
+    crate::freetransform::draw(tab, &painter, touch_mode);
     if let Some(hover) = response.hover_pos() {
         draw_cursor(app, &painter, hover, &ctx);
     }
-    if matches!(app.tab().map(|t| &t.interaction), Some(Interaction::Stroke(_) | Interaction::Moving { .. } | Interaction::Selecting { .. })) {
+    if matches!(app.tab().map(|t| &t.interaction), Some(Interaction::Stroke(_) | Interaction::Transform(_) | Interaction::Moving { .. } | Interaction::Selecting { .. })) {
         ctx.request_repaint();
     }
 }
@@ -250,6 +254,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 pub fn cancel_interaction(tab: &mut Tab) {
     match std::mem::replace(&mut tab.interaction, Interaction::None) {
         Interaction::Stroke(s) => s.cancel(tab),
+        Interaction::Transform(ft) => {
+            tab.interaction = Interaction::Transform(ft);
+            crate::freetransform::cancel(tab);
+        }
         Interaction::Moving { original, .. } => {
             tab.doc.active_layer_mut().pixels = original;
             tab.display.invalidate_all();

@@ -401,6 +401,7 @@ impl App {
     }
 
     pub fn undo(&mut self) {
+        self.cancel_free_transform();
         let Some(tab) = self.tab_mut() else { return };
         if !matches!(tab.interaction, Interaction::None) {
             return;
@@ -412,6 +413,7 @@ impl App {
     }
 
     pub fn redo(&mut self) {
+        self.cancel_free_transform();
         let Some(tab) = self.tab_mut() else { return };
         if !matches!(tab.interaction, Interaction::None) {
             return;
@@ -721,6 +723,9 @@ impl App {
             self.redo();
         } else if pressed(cmd, Key::Z) {
             self.undo();
+        }
+        if pressed(cmd, Key::T) {
+            self.start_free_transform(ctx);
         }
         if pressed(cmd, Key::O) {
             self.open_dialog(ctx);

@@ -5,6 +5,7 @@ mod app;
 mod canvas;
 mod dialogs;
 mod display;
+mod freetransform;
 mod icons;
 mod jobs;
 mod panels;

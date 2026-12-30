@@ -315,8 +315,48 @@ pub fn outline(m: &GrayImage) -> Vec<[(u32, u32); 2]> {
     segs
 }
 
+/// Select by colour across the whole image: how close each pixel is to `color` (0..255 per channel),
+/// soft-edged. `fuzziness` 0..200: how far a colour may differ and still be partly selected.
+pub fn color_range(img: &RgbaImage, color: [u8; 3], fuzziness: f32) -> GrayImage {
+    let (w, h) = img.dimensions();
+    let fuzz = fuzziness.max(1.0);
+    let lab = |p: [u8; 3]| {
+        // perceptual-ish distance: weighted RGB ("redmean")
+        (p[0] as f32, p[1] as f32, p[2] as f32)
+    };
+    let t = lab(color);
+    let data: Vec<u8> = img
+        .as_raw()
+        .par_chunks(4)
+        .map(|p| {
+            if p[3] == 0 {
+                return 0;
+            }
+            let c = lab([p[0], p[1], p[2]]);
+            let rmean = (c.0 + t.0) / 2.0;
+            let (dr, dg, db) = (c.0 - t.0, c.1 - t.1, c.2 - t.2);
+            let d = (((512.0 + rmean) * dr * dr) / 256.0 + 4.0 * dg * dg + ((767.0 - rmean) * db * db) / 256.0).sqrt() / 3.0;
+            let v = 1.0 - (d / fuzz);
+            (v.clamp(0.0, 1.0) * 255.0).round() as u8
+        })
+        .collect();
+    GrayImage::from_raw(w, h, data).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn color_range_picks_similar_colours_softly() {
+        let mut img = RgbaImage::new(3, 1);
+        img.put_pixel(0, 0, image::Rgba([250, 10, 10, 255]));
+        img.put_pixel(1, 0, image::Rgba([200, 40, 40, 255]));
+        img.put_pixel(2, 0, image::Rgba([10, 10, 250, 255]));
+        let m = color_range(&img, [255, 0, 0], 60.0);
+        let v: Vec<u8> = m.as_raw().clone();
+        assert!(v[0] > 200 && v[1] > 0 && v[1] < v[0] && v[2] == 0, "{v:?}");
+    }
+
     use super::*;
 
     #[test]

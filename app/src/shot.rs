@@ -79,6 +79,18 @@ impl App {
                             t.refresh();
                         }
                     }
+                    "transform" => {
+                        self.start_free_transform(ctx);
+                        if let Some(t) = self.tab_mut() {
+                            if let crate::canvas::Interaction::Transform(ft) = &mut t.interaction {
+                                ft.place.sx = 0.6;
+                                ft.place.sy = 0.6;
+                                ft.place.angle_deg = 20.0;
+                                ft.place.cx += 300.0;
+                            }
+                        }
+                    }
+                    "apply" => self.apply_free_transform(),
                     "ok" => {
                         if let Some(crate::dialogs::Dialog::AdjustLayer { before, label, .. }) = self.dialog.take() {
                             if let Some(t) = self.tab_mut() {
