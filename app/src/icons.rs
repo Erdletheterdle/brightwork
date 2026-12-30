@@ -123,6 +123,22 @@ pub fn paint_tool(painter: &Painter, rect: Rect, tool: Tool, color: Color32) {
                 painter.rect_filled(Rect::from_min_max(p(r, x - 0.1, 0.2), p(r, x + 0.1, 0.8)), 0.0, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a));
             }
         }
+        Tool::Heal => {
+            // a plaster: rounded bar at 45° with a pad and dots
+            let c = r.center();
+            let d = vec2(r.width() * 0.36, -r.height() * 0.36);
+            let n = vec2(r.width() * 0.16, r.height() * 0.16);
+            let pts = vec![c - d - n, c + d - n, c + d + n, c - d + n];
+            painter.add(Shape::closed_line(pts, s));
+            painter.add(Shape::closed_line(vec![c - d * 0.3 - n, c + d * 0.3 - n, c + d * 0.3 + n, c - d * 0.3 + n], s));
+            painter.circle_filled(c, w * 0.6, color);
+        }
+        Tool::Retouch => {
+            // a pointing finger smudging a short wave (dodge, burn, sponge, smudge, blur and sharpen live here)
+            painter.circle_stroke(p(r, 0.35, 0.35), r.width() * 0.22, s);
+            painter.line_segment([p(r, 0.5, 0.5), p(r, 0.9, 0.9)], Stroke::new(w * 1.6, color));
+            painter.add(Shape::line(vec![p(r, 0.05, 0.9), p(r, 0.2, 0.8), p(r, 0.35, 0.9), p(r, 0.5, 0.8)], s));
+        }
         Tool::Eyedropper => {
             painter.line_segment([p(r, 0.05, 0.95), p(r, 0.6, 0.4)], Stroke::new(w * 1.3, color));
             painter.circle_filled(p(r, 0.75, 0.25), r.width() * 0.18, color);

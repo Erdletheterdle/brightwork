@@ -91,6 +91,15 @@ impl App {
                         }
                     }
                     "apply" => self.apply_free_transform(),
+                    "caf" => self.content_aware_fill(ctx),
+                    "deselect" => self.deselect(),
+                    "smallsel" => {
+                        if let Some(t) = self.tab_mut() {
+                            let (w, h) = (t.doc.width as f32, t.doc.height as f32);
+                            t.doc.selection = Some(std::sync::Arc::new(brightwork_core::selection::ellipse(t.doc.width, t.doc.height, w * 0.42, h * 0.42, w * 0.58, h * 0.6)));
+                        }
+                    }
+                    "colorrange" => self.open_color_range(),
                     "ok" => {
                         if let Some(crate::dialogs::Dialog::AdjustLayer { before, label, .. }) = self.dialog.take() {
                             if let Some(t) = self.tab_mut() {

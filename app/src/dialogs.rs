@@ -53,6 +53,8 @@ pub enum Dialog {
     Feather(f32),
     Grow(i32),
     Effect { effect: Effect, sent: Option<Effect>, preview: bool },
+    /// Select by colour: the composite is kept so changes are quick.
+    ColorRange { color: [u8; 3], fuzz: f32, image: Arc<RgbaImage>, before: Document, shown: Option<([u8; 3], f32)> },
     /// Editing an adjustment layer's settings: changes show live; Cancel puts `before` back.
     AdjustLayer { layer_id: u64, effect: Effect, before: Document, label: &'static str },
     Text { x: f32, y: f32, text: String },
@@ -87,6 +89,29 @@ impl Dialog {
 }
 
 impl App {
+    pub fn open_color_range(&mut self) {
+        let Some(t) = self.tab() else { return };
+        let image = Arc::new(t.doc.composite());
+        let c = self.primary;
+        self.dialog = Some(Dialog::ColorRange { color: [c[0], c[1], c[2]], fuzz: 40.0, image, before: t.doc.clone(), shown: None });
+    }
+
+    pub fn content_aware_fill(&mut self, ctx: &egui::Context) {
+        if self.layer_locked() {
+            return;
+        }
+        if self.tab().is_some_and(|t| t.doc.selection.is_none()) {
+            self.error("Select what to remove first (a lasso around it works well), then choose Content-aware fill.");
+            return;
+        }
+        self.edit_in_background(ctx, "Content-aware fill", |d| {
+            let sel = d.selection.clone().ok_or("Nothing is selected.")?;
+            let layer = d.active_layer_mut();
+            let r = brightwork_core::retouch::content_aware_fill(layer.pixels_mut(), &sel);
+            if r.is_empty() { Err("Nothing was filled: the selection is empty.".into()) } else { Ok(()) }
+        });
+    }
+
     /// Add an adjustment layer above the active layer (masked to the selection, if any) and open its settings.
     pub fn add_adjustment_layer(&mut self, adj: Adjustment) {
         let Some(t) = self.tab_mut() else { return };
@@ -145,6 +170,8 @@ fn adjustment_items() -> Vec<(&'static str, Adjustment)> {
         ("Black and white…", Adjustment::BlackWhite(BlackWhite::default())),
         ("Channel mixer…", Adjustment::ChannelMixer(ChannelMixer::default())),
         ("Sepia…", Adjustment::Sepia(Sepia::default())),
+        ("Photo filter…", Adjustment::PhotoFilter(PhotoFilter::default())),
+        ("Gradient map…", Adjustment::GradientMap(GradientMap::default())),
         ("Threshold…", Adjustment::Threshold(Threshold::default())),
         ("Posterize…", Adjustment::Posterize(Posterize::default())),
         ("Desaturate", Adjustment::Desaturate),
@@ -331,6 +358,59 @@ fn effect_settings(ui: &mut egui::Ui, e: &mut Effect, touch: bool) -> bool {
             Adjustment::Threshold(s) => ch |= slider(ui, "Level", &mut s.level, 0.0..=255.0),
             Adjustment::Posterize(s) => ch |= slider_u32(ui, "Levels", &mut s.levels, 2..=255),
             Adjustment::Sepia(s) => ch |= slider(ui, "Amount", &mut s.amount, 0.0..=100.0),
+            Adjustment::GradientMap(s) => {
+                ui.label("Presets");
+                ui.horizontal_wrapped(|ui| {
+                    for (n, stops) in [
+                        ("Black → white", vec![(0.0, [0, 0, 0]), (1.0, [255, 255, 255])]),
+                        ("Duotone blue", vec![(0.0, [20, 30, 70]), (1.0, [250, 230, 190])]),
+                        ("Sunset", vec![(0.0, [40, 10, 60]), (0.5, [220, 70, 60]), (1.0, [255, 220, 140])]),
+                        ("Teal / orange", vec![(0.0, [10, 40, 50]), (0.5, [90, 140, 140]), (1.0, [255, 190, 120])]),
+                    ] {
+                        if ui.button(n).clicked() {
+                            s.stops = stops;
+                            ch = true;
+                        }
+                    }
+                });
+                ui.end_row();
+                for (i, (pos, c)) in s.stops.iter_mut().enumerate() {
+                    ui.label(format!("Stop {}", i + 1));
+                    ui.horizontal(|ui| {
+                        let mut c32 = Color32::from_rgb(c[0], c[1], c[2]);
+                        if ui.color_edit_button_srgba(&mut c32).changed() {
+                            *c = [c32.r(), c32.g(), c32.b()];
+                            ch = true;
+                        }
+                        ch |= ui.add(egui::Slider::new(pos, 0.0..=1.0)).changed();
+                    });
+                    ui.end_row();
+                }
+                ui.label("");
+                ch |= ui.checkbox(&mut s.reverse, "Reverse").changed();
+                ui.end_row();
+            }
+            Adjustment::PhotoFilter(s) => {
+                ui.label("Filter");
+                ui.horizontal_wrapped(|ui| {
+                    for (n, c) in [("Warming", [236, 138, 0]), ("Cooling", [0, 109, 255]), ("Sepia", [172, 122, 51]), ("Green", [25, 201, 25]), ("Magenta", [237, 1, 142])] {
+                        if ui.selectable_label(s.color == c, n).clicked() {
+                            s.color = c;
+                            ch = true;
+                        }
+                    }
+                    let mut c32 = Color32::from_rgb(s.color[0], s.color[1], s.color[2]);
+                    if ui.color_edit_button_srgba(&mut c32).changed() {
+                        s.color = [c32.r(), c32.g(), c32.b()];
+                        ch = true;
+                    }
+                });
+                ui.end_row();
+                ch |= slider(ui, "Density (%)", &mut s.density, 0.0..=100.0);
+                ui.label("");
+                ch |= ui.checkbox(&mut s.preserve_luminosity, "Keep brightness").changed();
+                ui.end_row();
+            }
             Adjustment::Invert | Adjustment::Desaturate => {}
         },
         Effect::Filter(f) => match f {
@@ -651,6 +731,50 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 keep = !(ok || cancel);
             });
         }
+        Dialog::ColorRange { color, fuzz, image, before, shown } => {
+            let mut ok = false;
+            let mut cancel = false;
+            window("Select by colour").show(ctx, |ui| {
+                egui::Grid::new("cr").num_columns(2).show(ui, |ui| {
+                    ui.label("Colour");
+                    ui.horizontal(|ui| {
+                        let mut c32 = Color32::from_rgb(color[0], color[1], color[2]);
+                        if ui.color_edit_button_srgba(&mut c32).changed() {
+                            *color = [c32.r(), c32.g(), c32.b()];
+                        }
+                        if ui.button("Use primary colour").clicked() {
+                            *color = [app.primary[0], app.primary[1], app.primary[2]];
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Fuzziness");
+                    ui.add(egui::Slider::new(fuzz, 1.0..=200.0));
+                    ui.end_row();
+                });
+                ui.label(RichText::new("Tip: pick the colour with the eyedropper first; it becomes the primary colour.").weak());
+                (ok, cancel) = ok_cancel(ui, "Select", touch);
+            });
+            if *shown != Some((*color, *fuzz)) && !cancel {
+                *shown = Some((*color, *fuzz));
+                let m = selection::color_range(image, *color, *fuzz);
+                if let Some(t) = app.tab_mut() {
+                    t.doc.selection = (!m.as_raw().iter().all(|&v| v == 0)).then(|| Arc::new(m));
+                    t.refresh();
+                }
+            }
+            if ok || cancel {
+                keep = false;
+                if let Some(t) = app.tab_mut() {
+                    let before = std::mem::replace(before, Document::new(1, 1, [0; 4]).unwrap());
+                    if ok {
+                        t.commit("Select colour range", before);
+                    } else {
+                        t.doc = before;
+                        t.refresh();
+                    }
+                }
+            }
+        }
         Dialog::AdjustLayer { layer_id, effect, before, label } => {
             let mut ok = false;
             let mut cancel = false;
@@ -896,6 +1020,8 @@ fn reset_adjust(a: &Adjustment) -> Adjustment {
         Adjustment::Posterize(_) => Adjustment::Posterize(Default::default()),
         Adjustment::Sepia(_) => Adjustment::Sepia(Default::default()),
         Adjustment::ChannelMixer(_) => Adjustment::ChannelMixer(Default::default()),
+        Adjustment::GradientMap(_) => Adjustment::GradientMap(Default::default()),
+        Adjustment::PhotoFilter(_) => Adjustment::PhotoFilter(Default::default()),
         other => other.clone(),
     }
 }

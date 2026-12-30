@@ -557,6 +557,90 @@ impl ChannelMixer {
     }
 }
 
+/// Gradient map: each pixel's Rec. 709 luma (0..1) picks a colour from a ramp of `stops`
+/// (position 0..1, sRGB colour), interpolated linearly in sRGB and held flat beyond the end
+/// stops. `reverse` flips the ramp. No valid stops falls back to black → white.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GradientMap {
+    pub stops: Vec<(f32, [u8; 3])>,
+    pub reverse: bool,
+}
+impl Default for GradientMap {
+    fn default() -> Self {
+        Self { stops: vec![(0.0, [0, 0, 0]), (1.0, [255, 255, 255])], reverse: false }
+    }
+}
+impl GradientMap {
+    /// The ramp baked to 256 entries, indexed by rounded luma.
+    pub fn lut(&self) -> [[u8; 3]; 256] {
+        let mut s: Vec<(f32, [u8; 3])> =
+            self.stops.iter().filter(|(p, _)| p.is_finite()).map(|&(p, c)| (p.clamp(0.0, 1.0), c)).collect();
+        s.sort_by(|a, b| a.0.total_cmp(&b.0)); // stable: equal positions keep their order
+        if s.is_empty() {
+            s = Self::default().stops;
+        }
+        std::array::from_fn(|i| {
+            let t = i as f32 / 255.0;
+            let t = if self.reverse { 1.0 - t } else { t };
+            let k = s.partition_point(|st| st.0 <= t);
+            if k == 0 {
+                return s[0].1;
+            }
+            if k == s.len() {
+                return s[k - 1].1;
+            }
+            let (a, b) = (s[k - 1], s[k]);
+            let f = if b.0 > a.0 { (t - a.0) / (b.0 - a.0) } else { 1.0 };
+            std::array::from_fn(|c| clamp_u8(a.1[c] as f32 + (b.1[c] as f32 - a.1[c] as f32) * f))
+        })
+    }
+    pub fn apply(&self, img: &mut RgbaImage, mask: Option<&GrayImage>) {
+        let lut = self.lut();
+        map_pixels(img, mask, |p| {
+            let c = lut[clamp_u8(luma(p[0], p[1], p[2])) as usize];
+            p[..3].copy_from_slice(&c);
+        });
+    }
+}
+
+/// Photo filter: light passes through a coloured filter. In linear light each channel is
+/// multiplied by the filter colour, mixed in by `density` (0..100). With `preserve_luminosity`
+/// the result is rescaled to the pixel's original luminance.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PhotoFilter {
+    pub color: [u8; 3],
+    pub density: f32,
+    pub preserve_luminosity: bool,
+}
+impl Default for PhotoFilter {
+    /// Photoshop's "Warming Filter (85)" at 25%.
+    fn default() -> Self {
+        Self { color: [236, 138, 0], density: 25.0, preserve_luminosity: true }
+    }
+}
+impl PhotoFilter {
+    pub fn apply(&self, img: &mut RgbaImage, mask: Option<&GrayImage>) {
+        let d = sane(self.density, 25.0, 0.0, 100.0) / 100.0;
+        let gains: [f32; 3] = std::array::from_fn(|c| 1.0 - d + d * to_linear(self.color[c]));
+        if !self.preserve_luminosity {
+            let luts: [[u8; 256]; 3] = std::array::from_fn(|c| std::array::from_fn(|i| to_srgb(to_linear(i as u8) * gains[c])));
+            apply_luts(img, mask, &luts);
+            return;
+        }
+        const Y: [f32; 3] = [0.2126, 0.7152, 0.0722];
+        map_pixels(img, mask, |p| {
+            let lin: [f32; 3] = std::array::from_fn(|c| to_linear(p[c]));
+            let y0: f32 = (0..3).map(|c| Y[c] * lin[c]).sum();
+            let out: [f32; 3] = std::array::from_fn(|c| lin[c] * gains[c]);
+            let y1: f32 = (0..3).map(|c| Y[c] * out[c]).sum();
+            let k = if y1 > 1e-6 { y0 / y1 } else { 1.0 };
+            for c in 0..3 {
+                p[c] = to_srgb(out[c] * k);
+            }
+        });
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The Adjustment enum
 // ---------------------------------------------------------------------------------------------
@@ -580,6 +664,8 @@ pub enum Adjustment {
     Sepia(Sepia),
     ChannelMixer(ChannelMixer),
     Desaturate,
+    GradientMap(GradientMap),
+    PhotoFilter(PhotoFilter),
 }
 
 impl Adjustment {
@@ -602,7 +688,34 @@ impl Adjustment {
             Adjustment::Sepia(Default::default()),
             Adjustment::ChannelMixer(Default::default()),
             Adjustment::Desaturate,
+            Adjustment::GradientMap(Default::default()),
+            Adjustment::PhotoFilter(Default::default()),
         ]
+    }
+
+    /// True when each output pixel depends only on the same input pixel, so the adjustment can
+    /// be applied to any piece of an image (a row, a tile) with the same result as to the whole.
+    pub fn is_per_pixel(&self) -> bool {
+        match self {
+            Adjustment::ShadowsHighlights(_) => false,
+            Adjustment::BrightnessContrast(_)
+            | Adjustment::Exposure(_)
+            | Adjustment::Levels(_)
+            | Adjustment::Curves(_)
+            | Adjustment::HueSaturation(_)
+            | Adjustment::Vibrance(_)
+            | Adjustment::ColorBalance(_)
+            | Adjustment::WhiteBalance(_)
+            | Adjustment::BlackWhite(_)
+            | Adjustment::Invert
+            | Adjustment::Threshold(_)
+            | Adjustment::Posterize(_)
+            | Adjustment::Sepia(_)
+            | Adjustment::ChannelMixer(_)
+            | Adjustment::Desaturate
+            | Adjustment::GradientMap(_)
+            | Adjustment::PhotoFilter(_) => true,
+        }
     }
 
     pub fn apply(&self, img: &mut RgbaImage, mask: Option<&GrayImage>) {
@@ -630,6 +743,8 @@ impl Adjustment {
                 let v = clamp_u8(luma(p[0], p[1], p[2]));
                 p[..3].fill(v);
             }),
+            Adjustment::GradientMap(a) => a.apply(img, mask),
+            Adjustment::PhotoFilter(a) => a.apply(img, mask),
         }
     }
 
@@ -651,6 +766,8 @@ impl Adjustment {
             Adjustment::Sepia(_) => "Sepia",
             Adjustment::ChannelMixer(_) => "Channel Mixer",
             Adjustment::Desaturate => "Desaturate",
+            Adjustment::GradientMap(_) => "Gradient Map",
+            Adjustment::PhotoFilter(_) => "Photo Filter",
         }
     }
 }
@@ -1070,7 +1187,13 @@ mod tests {
             all.push(Adjustment::Threshold(Threshold { level: x }));
             all.push(Adjustment::Sepia(Sepia { amount: x }));
             all.push(Adjustment::ChannelMixer(ChannelMixer { red: [x; 4], green: [-x; 4], blue: [x; 4], monochrome: false }));
+            all.push(Adjustment::GradientMap(GradientMap { stops: vec![(x, [1, 2, 3]), (-x, [200, 100, 0]), (0.5, [9, 9, 9])], reverse: true }));
+            all.push(Adjustment::PhotoFilter(PhotoFilter { color: [0, 0, 0], density: x, preserve_luminosity: true }));
+            all.push(Adjustment::PhotoFilter(PhotoFilter { color: [255, 0, 9], density: -x, preserve_luminosity: false }));
         }
+        all.push(Adjustment::GradientMap(GradientMap { stops: vec![], reverse: false }));
+        all.push(Adjustment::GradientMap(GradientMap { stops: vec![(0.3, [10, 20, 30])], reverse: false }));
+        all.push(Adjustment::GradientMap(GradientMap { stops: vec![(0.5, [0, 0, 0]), (0.5, [255, 255, 255])], reverse: false }));
         for n in [0, 1, 2, 255, 256, u32::MAX] {
             all.push(Adjustment::Posterize(Posterize { levels: n }));
         }
@@ -1093,10 +1216,137 @@ mod tests {
         all.push(Adjustment::Curves(Curves { channel: Channel::Blue, points: vec![(0.0, 0.1), (0.33, 0.7), (1.0, 0.9)] }));
         all.push(Adjustment::Levels(Levels { channel: Channel::Green, in_black: 12.5, in_white: 240.0, gamma: 1.7, out_black: 3.0, out_white: 250.0 }));
         all.push(Adjustment::ColorBalance(ColorBalance { shadows: [1.5, -2.0, 3.0], midtones: [0.1; 3], highlights: [-99.9; 3], preserve_luminosity: true }));
+        all.push(Adjustment::GradientMap(GradientMap { stops: vec![(0.0, [1, 2, 3]), (0.4, [200, 10, 0]), (1.0, [5, 250, 6])], reverse: true }));
+        all.push(Adjustment::PhotoFilter(PhotoFilter { color: [0, 100, 255], density: 60.5, preserve_luminosity: false }));
         for a in all {
             let s = serde_json::to_string(&a).unwrap();
             let back: Adjustment = serde_json::from_str(&s).unwrap();
             assert_eq!(back, a, "{s}");
         }
+    }
+
+    /// Non-trivial settings for every adjustment kind.
+    fn non_trivial() -> Vec<Adjustment> {
+        vec![
+            Adjustment::BrightnessContrast(BrightnessContrast { brightness: 30.0, contrast: 40.0 }),
+            Adjustment::Exposure(Exposure { exposure_ev: 1.2, offset: 0.02, gamma: 1.3 }),
+            Adjustment::Levels(Levels { channel: Channel::Green, in_black: 20.0, in_white: 220.0, gamma: 1.4, out_black: 5.0, out_white: 250.0 }),
+            Adjustment::Curves(Curves { channel: Channel::Rgb, points: vec![(0.0, 0.1), (0.4, 0.6), (1.0, 0.9)] }),
+            Adjustment::HueSaturation(HueSaturation { hue: 40.0, saturation: 30.0, lightness: -10.0, colorize: false }),
+            Adjustment::Vibrance(Vibrance { vibrance: 60.0, saturation: -20.0 }),
+            Adjustment::ColorBalance(ColorBalance { shadows: [20.0, 0.0, -10.0], midtones: [0.0, 15.0, 0.0], highlights: [-5.0, 0.0, 30.0], preserve_luminosity: true }),
+            Adjustment::WhiteBalance(WhiteBalance { temperature: 40.0, tint: -20.0 }),
+            Adjustment::ShadowsHighlights(ShadowsHighlights { shadows: 80.0, highlights: 60.0 }),
+            Adjustment::BlackWhite(BlackWhite { red: 120.0, yellow: -30.0, ..Default::default() }),
+            Adjustment::Invert,
+            Adjustment::Threshold(Threshold { level: 90.0 }),
+            Adjustment::Posterize(Posterize { levels: 5 }),
+            Adjustment::Sepia(Sepia { amount: 70.0 }),
+            Adjustment::ChannelMixer(ChannelMixer { red: [80.0, 30.0, -10.0, 5.0], ..Default::default() }),
+            Adjustment::Desaturate,
+            Adjustment::GradientMap(GradientMap { stops: vec![(0.0, [20, 0, 80]), (0.5, [250, 60, 0]), (1.0, [255, 255, 160])], reverse: false }),
+            Adjustment::PhotoFilter(PhotoFilter { color: [0, 90, 255], density: 60.0, preserve_luminosity: true }),
+        ]
+    }
+
+    fn row_by_row(a: &Adjustment, img: &RgbaImage) -> RgbaImage {
+        let (w, h) = img.dimensions();
+        let mut out = RgbaImage::new(w, h);
+        for y in 0..h {
+            let mut row = image::imageops::crop_imm(img, 0, y, w, 1).to_image();
+            a.apply(&mut row, None);
+            image::imageops::replace(&mut out, &row, 0, y as i64);
+        }
+        out
+    }
+
+    #[test]
+    fn per_pixel_adjustments_match_row_by_row() {
+        let list = non_trivial();
+        for d in Adjustment::all_defaults() {
+            assert!(
+                list.iter().any(|a| std::mem::discriminant(a) == std::mem::discriminant(&d)),
+                "{} missing from non_trivial()",
+                d.name()
+            );
+        }
+        // Some structure so neighbourhood operations really differ between rows.
+        let mut img = test_img();
+        for x in 0..16 {
+            for y in 0..13 {
+                img.put_pixel(x, y, Rgba([20, 25, 30, 255]));
+            }
+        }
+        for a in &list {
+            let mut whole = img.clone();
+            a.apply(&mut whole, None);
+            assert_ne!(whole, img, "{} should change the image", a.name());
+            let rows = row_by_row(a, &img);
+            if a.is_per_pixel() {
+                assert_eq!(whole, rows, "{} claims to be per-pixel", a.name());
+            } else {
+                assert_ne!(whole, rows, "{} is not per-pixel, so rows should differ", a.name());
+            }
+        }
+        assert!(!Adjustment::ShadowsHighlights(Default::default()).is_per_pixel());
+    }
+
+    #[test]
+    fn gradient_map_maps_luma_to_the_ramp() {
+        let img = test_img();
+        // Default black → white is a luma desaturate.
+        let mut out = img.clone();
+        GradientMap::default().apply(&mut out, None);
+        let mut des = img.clone();
+        Adjustment::Desaturate.apply(&mut des, None);
+        assert!(max_diff(&out, &des) <= 1);
+        // Reverse is the inverse.
+        let mut rev = img.clone();
+        GradientMap { reverse: true, ..Default::default() }.apply(&mut rev, None);
+        for (r, o) in rev.pixels().zip(out.pixels()) {
+            assert!((255 - r.0[0]).abs_diff(o.0[0]) <= 1);
+            assert_eq!(r.0[3], o.0[3]);
+        }
+        // Three stops, out of order: black, red at mid, yellow at the top.
+        let g = GradientMap { stops: vec![(1.0, [255, 255, 0]), (0.0, [0, 0, 0]), (0.5, [255, 0, 0])], reverse: false };
+        let lut = g.lut();
+        assert_eq!(lut[0], [0, 0, 0]);
+        assert_eq!(lut[255], [255, 255, 0]);
+        assert!(lut[64][0].abs_diff(128) <= 1 && lut[64][1] == 0);
+        assert!(lut[191][0] == 255 && lut[191][1].abs_diff(127) <= 2);
+        // Held flat outside the end stops; a single stop is a solid colour.
+        let g = GradientMap { stops: vec![(0.25, [10, 20, 30]), (0.75, [200, 100, 50])], reverse: false }.lut();
+        assert_eq!((g[0], g[255]), ([10, 20, 30], [200, 100, 50]));
+        let g = GradientMap { stops: vec![(0.3, [7, 8, 9])], reverse: false }.lut();
+        assert!(g.iter().all(|c| *c == [7, 8, 9]));
+    }
+
+    #[test]
+    fn photo_filter_tints_and_keeps_luminance() {
+        let y = |p: [u8; 4]| 0.2126 * to_linear(p[0]) + 0.7152 * to_linear(p[1]) + 0.0722 * to_linear(p[2]);
+        let grey = Rgba([128u8, 128, 128, 200]);
+        let mut img = RgbaImage::from_pixel(3, 2, grey);
+        PhotoFilter::default().apply(&mut img, None);
+        let p = img.get_pixel(0, 0).0;
+        assert!(p[0] > p[1] && p[1] > p[2], "warm: {p:?}");
+        assert!((y(p) - y(grey.0)).abs() < 0.01, "luminance kept");
+        assert_eq!(p[3], 200);
+        // Cooling filter without preserving luminosity darkens and turns blue.
+        let mut img = RgbaImage::from_pixel(2, 2, grey);
+        PhotoFilter { color: [0, 90, 255], density: 80.0, preserve_luminosity: false }.apply(&mut img, None);
+        let p = img.get_pixel(1, 1).0;
+        assert!(p[2] > p[0] && y(p) < y(grey.0), "{p:?}");
+        // Density 0 is the identity; more density is a stronger tint.
+        let img = test_img();
+        let mut out = img.clone();
+        PhotoFilter { density: 0.0, ..Default::default() }.apply(&mut out, None);
+        assert!(max_diff(&out, &img) <= 1);
+        let warmth = |d: f32| {
+            let mut i = RgbaImage::from_pixel(1, 1, grey);
+            PhotoFilter { density: d, ..Default::default() }.apply(&mut i, None);
+            let p = i.get_pixel(0, 0).0;
+            p[0] as i32 - p[2] as i32
+        };
+        assert!(warmth(10.0) < warmth(50.0) && warmth(50.0) < warmth(100.0));
     }
 }

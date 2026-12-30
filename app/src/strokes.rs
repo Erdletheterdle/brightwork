@@ -6,33 +6,39 @@
 use crate::app::Tab;
 use brightwork_core::document::{crop_image, paste_image, Rect};
 use brightwork_core::paint::Stroke;
+use brightwork_core::retouch::RetouchStroke;
 use brightwork_core::Document;
 use image::{GrayImage, RgbaImage};
 use std::sync::Arc;
 
 pub enum Painter {
     Paint(Stroke),
+    Retouch(RetouchStroke),
 }
 
 impl Painter {
     fn to(&mut self, img: &mut RgbaImage, x: f32, y: f32, pressure: f32) -> Rect {
         match self {
             Painter::Paint(s) => s.to(img, x, y, pressure),
+            Painter::Retouch(s) => s.to(img, x, y, pressure),
         }
     }
     fn finish(&mut self, _img: &mut RgbaImage) -> Rect {
         match self {
             Painter::Paint(_) => Rect::default(),
+            Painter::Retouch(s) => s.finish(_img),
         }
     }
     fn dirty(&self) -> Rect {
         match self {
             Painter::Paint(s) => s.dirty,
+            Painter::Retouch(s) => s.dirty,
         }
     }
     fn before_patch(&self) -> RgbaImage {
         match self {
             Painter::Paint(s) => s.before_patch(),
+            Painter::Retouch(s) => s.before_patch(),
         }
     }
 }
@@ -40,6 +46,16 @@ impl Painter {
 struct MaskWork {
     work: RgbaImage,
     before: Document,
+}
+
+impl ActiveStroke {
+    /// Spot-heal area marked so far (canvas rect), to show while dragging.
+    pub fn marked(&self) -> Option<Rect> {
+        match &self.painter {
+            Painter::Retouch(s) if matches!(s.kind, brightwork_core::retouch::RetouchKind::SpotHeal) => Some(s.marked_area()),
+            _ => None,
+        }
+    }
 }
 
 pub struct ActiveStroke {

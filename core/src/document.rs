@@ -84,7 +84,7 @@ pub fn paste_image(img: &mut RgbaImage, patch: &RgbaImage, x: u32, y: u32) {
 
 /// Can this adjustment be an adjustment layer? (It must work pixel by pixel, since layers are composited a row at a time.)
 pub fn can_be_layer(a: &Adjustment) -> bool {
-    !matches!(a, Adjustment::ShadowsHighlights(_))
+    a.is_per_pixel()
 }
 
 static NEXT_LAYER_ID: AtomicU64 = AtomicU64::new(1);

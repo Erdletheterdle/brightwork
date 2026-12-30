@@ -4,7 +4,8 @@
 //! two fingers pinch-zoom and pan; a quick two-finger tap undoes and a three-finger tap redoes.
 
 use crate::app::{App, Tab};
-use crate::tools::Tool;
+use crate::tools::{RetouchMode, Tool};
+use brightwork_core::retouch::{RetouchKind, RetouchStroke};
 use brightwork_core::document::crop_image;
 use crate::strokes::{ActiveStroke, Painter};
 use brightwork_core::paint::{self, Brush, BrushMode, Stroke};
@@ -287,6 +288,47 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
     .collect();
 
     match tool {
+        Tool::Heal | Tool::Retouch => {
+            if response.drag_started() || (response.clicked() && !matches!(app.tabs[idx].interaction, Interaction::Stroke(_))) {
+                if app.layer_locked() {
+                    return;
+                }
+                let st = &app.settings;
+                let (kind, size, hardness, label) = if tool == Tool::Heal {
+                    (RetouchKind::SpotHeal, st.heal_size, 0.6, "Spot healing")
+                } else {
+                    let m = st.retouch_mode;
+                    let label = match m {
+                        RetouchMode::Dodge => "Dodge",
+                        RetouchMode::Burn => "Burn",
+                        RetouchMode::Sponge => "Sponge",
+                        RetouchMode::Smudge => "Smudge",
+                        RetouchMode::Blur => "Blur brush",
+                        RetouchMode::Sharpen => "Sharpen brush",
+                    };
+                    (st.retouch[m as usize].clone(), st.retouch_size, st.retouch_hardness, label)
+                };
+                let tab = &mut app.tabs[idx];
+                let selection = tab.doc.selection.clone();
+                let Some(mut stroke) = ActiveStroke::begin(tab, false, label, |px| Painter::Retouch(RetouchStroke::begin(kind, size, hardness, 0.15, px, selection))) else { return };
+                let start = ctx.input(|i| i.pointer.press_origin()).map_or(p, |o| tab.view.to_canvas(o));
+                stroke.to(tab, start.x, start.y, pressure);
+                tab.interaction = Interaction::Stroke(Box::new(stroke));
+            }
+            let tab = &mut app.tabs[idx];
+            match std::mem::replace(&mut tab.interaction, Interaction::None) {
+                Interaction::Stroke(mut s) => {
+                    for m in moves.iter().chain(std::iter::once(&p)) {
+                        s.to(tab, m.x, m.y, pressure);
+                    }
+                    tab.interaction = Interaction::Stroke(s);
+                }
+                other => tab.interaction = other,
+            }
+            if !response.dragged() && !response.drag_started() {
+                finish_stroke(tab);
+            }
+        }
         Tool::Brush | Tool::Eraser | Tool::Clone => {
             if response.drag_started() || (response.clicked() && !matches!(app.tabs[idx].interaction, Interaction::Stroke(_))) {
                 if app.lock_only() || (!app.paints_mask() && app.no_pixels()) {
@@ -747,8 +789,21 @@ fn draw_cursor(app: &App, painter: &egui::Painter, hover: Pos2, ctx: &egui::Cont
         Tool::Clone => Some(&app.settings.clone),
         _ => None,
     };
-    if let Some(b) = brush {
-        let r = (b.size * tab.view.zoom / 2.0).max(1.5);
+    let size = brush.map(|b| b.size).or(match app.tool {
+        Tool::Heal => Some(app.settings.heal_size),
+        Tool::Retouch => Some(app.settings.retouch_size),
+        _ => None,
+    });
+    // spot healing: show the marked area while dragging
+    if let Interaction::Stroke(s) = &tab.interaction {
+        if let Some(r) = s.marked().filter(|r| !r.is_empty()) {
+            let a = tab.view.to_screen(vec2(r.x as f32, r.y as f32));
+            let b = tab.view.to_screen(vec2((r.x + r.w) as f32, (r.y + r.h) as f32));
+            painter.rect_filled(egui::Rect::from_min_max(a, b), 4.0, Color32::from_rgba_unmultiplied(255, 80, 80, 60));
+        }
+    }
+    if let Some(size) = size {
+        let r = (size * tab.view.zoom / 2.0).max(1.5);
         painter.circle_stroke(hover, r, Line::new(2.5, Color32::from_black_alpha(150)));
         painter.circle_stroke(hover, r, Line::new(1.0, Color32::WHITE));
         if app.tool == Tool::Clone {

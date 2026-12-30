@@ -1,6 +1,7 @@
 //! The tools and their settings.
 
 use brightwork_core::paint::{Brush, GradientShape};
+use brightwork_core::retouch::RetouchKind;
 use brightwork_core::selection::Combine;
 use brightwork_core::text::{Align, TextStyle};
 
@@ -16,6 +17,8 @@ pub enum Tool {
     Brush,
     Eraser,
     Clone,
+    Heal,
+    Retouch,
     Fill,
     Gradient,
     Eyedropper,
@@ -23,7 +26,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 14] = [
+    pub const ALL: [Tool; 16] = [
         Tool::Hand,
         Tool::Move,
         Tool::RectSelect,
@@ -34,6 +37,8 @@ impl Tool {
         Tool::Brush,
         Tool::Eraser,
         Tool::Clone,
+        Tool::Heal,
+        Tool::Retouch,
         Tool::Fill,
         Tool::Gradient,
         Tool::Eyedropper,
@@ -52,6 +57,8 @@ impl Tool {
             Tool::Brush => "Brush",
             Tool::Eraser => "Eraser",
             Tool::Clone => "Clone stamp",
+            Tool::Heal => "Spot healing brush",
+            Tool::Retouch => "Retouch brush (dodge, burn, sponge, smudge, blur, sharpen)",
             Tool::Fill => "Fill",
             Tool::Gradient => "Gradient",
             Tool::Eyedropper => "Eyedropper",
@@ -72,6 +79,8 @@ impl Tool {
             Tool::Brush => Key::B,
             Tool::Eraser => Key::X,
             Tool::Clone => Key::S,
+            Tool::Heal => Key::J,
+            Tool::Retouch => Key::O,
             Tool::Fill => Key::G,
             Tool::Gradient => Key::D,
             Tool::Eyedropper => Key::I,
@@ -81,11 +90,42 @@ impl Tool {
 
     /// Tools that change pixels of the active layer.
     pub fn paints(self) -> bool {
-        matches!(self, Tool::Brush | Tool::Eraser | Tool::Clone | Tool::Fill | Tool::Gradient | Tool::Move)
+        matches!(self, Tool::Brush | Tool::Eraser | Tool::Clone | Tool::Heal | Tool::Retouch | Tool::Fill | Tool::Gradient | Tool::Move)
+    }
+}
+
+/// The retouch brush's modes, each remembering its own settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetouchMode {
+    Dodge,
+    Burn,
+    Sponge,
+    Smudge,
+    Blur,
+    Sharpen,
+}
+
+impl RetouchMode {
+    pub const ALL: [RetouchMode; 6] = [RetouchMode::Dodge, RetouchMode::Burn, RetouchMode::Sponge, RetouchMode::Smudge, RetouchMode::Blur, RetouchMode::Sharpen];
+    pub fn name(self) -> &'static str {
+        match self {
+            RetouchMode::Dodge => "Dodge (lighten)",
+            RetouchMode::Burn => "Burn (darken)",
+            RetouchMode::Sponge => "Sponge (saturation)",
+            RetouchMode::Smudge => "Smudge",
+            RetouchMode::Blur => "Blur",
+            RetouchMode::Sharpen => "Sharpen",
+        }
     }
 }
 
 pub struct Settings {
+    pub retouch_mode: RetouchMode,
+    /// Settings for each retouch mode (index = RetouchMode as usize).
+    pub retouch: [RetouchKind; 6],
+    pub retouch_size: f32,
+    pub retouch_hardness: f32,
+    pub heal_size: f32,
     pub brush: Brush,
     pub eraser: Brush,
     pub clone: Brush,
@@ -114,6 +154,11 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            retouch_mode: RetouchMode::Dodge,
+            retouch: [RetouchKind::dodge(), RetouchKind::burn(), RetouchKind::sponge(), RetouchKind::smudge(), RetouchKind::blur(), RetouchKind::sharpen()],
+            retouch_size: 60.0,
+            retouch_hardness: 0.3,
+            heal_size: 30.0,
             brush: Brush::default(),
             eraser: Brush { hardness: 0.8, ..Brush::default() },
             clone: Brush { size: 40.0, hardness: 0.5, ..Brush::default() },

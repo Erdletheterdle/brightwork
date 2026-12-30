@@ -117,6 +117,9 @@ pub fn menu_bar(app: &mut App, ui: &mut egui::Ui) {
                     if ui.button("Free transform (Ctrl+T)").clicked() {
                         app.start_free_transform(ui.ctx());
                     }
+                    if ui.button("Content-aware fill (remove selected)").clicked() {
+                        app.content_aware_fill(ui.ctx());
+                    }
                     ui.separator();
                     if ui.button("Cut").clicked() {
                         app.cut();
@@ -153,6 +156,9 @@ pub fn menu_bar(app: &mut App, ui: &mut egui::Ui) {
                     }
                     if ui.button("Invert").clicked() {
                         app.invert_selection();
+                    }
+                    if ui.button("Colour range…").clicked() {
+                        app.open_color_range();
                     }
                     if ui.button("From layer (opaque pixels)").clicked() {
                         app.edit("Select layer", |d| {
@@ -437,6 +443,50 @@ fn tool_options(app: &mut App, ui: &mut egui::Ui) {
     match app.tool {
         Tool::Brush => brush_sliders(ui, &mut s.brush),
         Tool::Eraser => brush_sliders(ui, &mut s.eraser),
+        Tool::Heal => {
+            ui.label("Size");
+            ui.add(egui::Slider::new(&mut s.heal_size, 2.0..=500.0).logarithmic(true).suffix(" px"));
+            ui.label(RichText::new("Paint over a blemish; it's replaced from its surroundings when you lift.").weak());
+        }
+        Tool::Retouch => {
+            use brightwork_core::retouch::{Range, RetouchKind};
+            egui::ComboBox::from_id_salt("retouch-mode").selected_text(s.retouch_mode.name()).show_ui(ui, |ui| {
+                for m in crate::tools::RetouchMode::ALL {
+                    ui.selectable_value(&mut s.retouch_mode, m, m.name());
+                }
+            });
+            ui.label("Size");
+            ui.add(egui::Slider::new(&mut s.retouch_size, 2.0..=1000.0).logarithmic(true).suffix(" px"));
+            ui.label("Hardness");
+            let mut h = s.retouch_hardness * 100.0;
+            if ui.add(egui::Slider::new(&mut h, 0.0..=100.0).suffix("%").integer()).changed() {
+                s.retouch_hardness = h / 100.0;
+            }
+            let pct = |ui: &mut egui::Ui, label: &str, v: &mut f32| {
+                ui.label(label);
+                let mut x = *v * 100.0;
+                if ui.add(egui::Slider::new(&mut x, 1.0..=100.0).suffix("%").integer()).changed() {
+                    *v = x / 100.0;
+                }
+            };
+            match &mut s.retouch[s.retouch_mode as usize] {
+                RetouchKind::Dodge { range, exposure } | RetouchKind::Burn { range, exposure } => {
+                    egui::ComboBox::from_id_salt("range").selected_text(format!("{range:?}")).show_ui(ui, |ui| {
+                        for r in [Range::Shadows, Range::Midtones, Range::Highlights] {
+                            ui.selectable_value(range, r, format!("{r:?}"));
+                        }
+                    });
+                    pct(ui, "Exposure", exposure);
+                }
+                RetouchKind::Sponge { saturate, amount } => {
+                    ui.selectable_value(saturate, false, "Desaturate");
+                    ui.selectable_value(saturate, true, "Saturate");
+                    pct(ui, "Amount", amount);
+                }
+                RetouchKind::Smudge { strength } | RetouchKind::Blur { strength } | RetouchKind::Sharpen { strength } => pct(ui, "Strength", strength),
+                RetouchKind::SpotHeal => {}
+            }
+        }
         Tool::Clone => {
             if ui.selectable_label(s.clone_pick_source, "Set source").on_hover_text("Then tap the spot to copy from (or Alt+click)").clicked() {
                 s.clone_pick_source = !s.clone_pick_source;
