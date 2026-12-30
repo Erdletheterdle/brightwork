@@ -9,7 +9,7 @@ use brightwork_core::transform::{self, Anchor, Resample};
 use brightwork_core::{selection, Document, Layer};
 use eframe::egui::{self, vec2, Color32, RichText, Sense};
 use image::{GrayImage, RgbaImage};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +65,10 @@ pub enum Dialog {
     Recover(Vec<(String, PathBuf)>),
     Help,
     About,
+    /// In-app file browser (Android has no file dialog we can call): folder, and its listing once read.
+    Browse { dir: PathBuf, entries: Option<Result<Vec<(String, PathBuf, bool)>, String>> },
+    /// Android export: pick a format; the file goes to Pictures/Brightwork.
+    ExportFormat(String),
 }
 
 impl Dialog {
@@ -78,6 +82,9 @@ impl Dialog {
     pub fn canvas(w: u32, h: u32) -> Self {
         Dialog::Canvas { w, h, orig: (w, h), anchor: Anchor::default() }
     }
+    pub fn browse(dir: PathBuf) -> Self {
+        Dialog::Browse { dir, entries: None }
+    }
     pub fn text_at(x: f32, y: f32) -> Self {
         Dialog::Text { x, y, text: String::new() }
     }
@@ -86,7 +93,7 @@ impl Dialog {
     }
     /// Dialogs that make no sense once the picture they were for is closed.
     pub fn needs_document(&self) -> bool {
-        !matches!(self, Dialog::NewImage { .. } | Dialog::Recover(_) | Dialog::Help | Dialog::About)
+        !matches!(self, Dialog::NewImage { .. } | Dialog::Recover(_) | Dialog::Help | Dialog::About | Dialog::Browse { .. })
     }
 }
 
@@ -1091,6 +1098,95 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 });
             });
         }
+        Dialog::Browse { dir, entries } => {
+            let mut go: Option<PathBuf> = None;
+            let mut open: Option<PathBuf> = None;
+            let mut close = false;
+            let entries = entries.get_or_insert_with(|| list_dir(dir));
+            let screen = ctx.content_rect();
+            egui::Window::new("Open a picture")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .fixed_size(vec2((screen.width() - 40.0).min(560.0), (screen.height() - 160.0).min(700.0)))
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (name, p) in crate::platform::browse_places() {
+                            if ui.selectable_label(*dir == p, name).clicked() {
+                                go = Some(p);
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(dir.parent().is_some(), egui::Button::new("⬆ Up")).clicked() {
+                            go = dir.parent().map(Path::to_path_buf);
+                        }
+                        ui.label(RichText::new(dir.display().to_string()).weak());
+                    });
+                    ui.separator();
+                    let row = if touch { 52.0 } else { 26.0 };
+                    egui::ScrollArea::vertical().max_height(ui.available_height() - row - 20.0).show(ui, |ui| match entries {
+                        Ok(list) if list.is_empty() => {
+                            ui.label("No pictures here.");
+                        }
+                        Ok(list) => {
+                            for (name, p, is_dir) in list.iter() {
+                                let label = if *is_dir { format!("📁  {name}") } else { format!("🖼  {name}") };
+                                if ui.add_sized(vec2(ui.available_width(), row), egui::Button::new(label).wrap_mode(egui::TextWrapMode::Truncate)).clicked() {
+                                    if *is_dir {
+                                        go = Some(p.clone());
+                                    } else {
+                                        open = Some(p.clone());
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            ui.label(e.as_str());
+                            if ui.button("Allow access to photos").clicked() {
+                                crate::platform::request_photo_access();
+                                go = Some(dir.clone());
+                            }
+                        }
+                    });
+                    ui.separator();
+                    close = ui.add(egui::Button::new("Cancel").min_size(vec2(120.0, row))).clicked();
+                });
+            if let Some(p) = go {
+                *dir = p;
+                *entries = list_dir(dir);
+            }
+            if let Some(p) = open {
+                app.open_path(ctx, p);
+                keep = false;
+            }
+            if close {
+                keep = false;
+            }
+        }
+        Dialog::ExportFormat(stem) => {
+            window("Export picture").show(ctx, |ui| {
+                ui.label("Saved to Pictures/Brightwork, so it shows in your Gallery.");
+                let size = vec2(110.0, if touch { 52.0 } else { 28.0 });
+                let mut pick = None;
+                ui.horizontal_wrapped(|ui| {
+                    for (label, ext) in [("PNG", "png"), ("JPEG", "jpg"), ("WebP", "webp")] {
+                        if ui.add(egui::Button::new(label).min_size(size)).clicked() {
+                            pick = Some(ext);
+                        }
+                    }
+                });
+                if let Some(ext) = pick {
+                    if let Some(p) = crate::platform::pick_save(None, &format!("{stem}.{ext}"), &[]) {
+                        app.export_to(ctx, p);
+                    } else {
+                        app.error("Couldn't create the Pictures/Brightwork folder.");
+                    }
+                }
+                let cancel = ui.add(egui::Button::new("Cancel").min_size(size)).clicked();
+                keep = pick.is_none() && !cancel;
+            });
+        }
         Dialog::Help => {
             window("Touch and keyboard shortcuts").show(ctx, |ui| {
                 egui::Grid::new("help").striped(true).show(ui, |ui| {
@@ -1136,6 +1232,33 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if keep && app.dialog.is_none() {
         app.dialog = Some(dialog);
     }
+}
+
+/// Folders first, then pictures and projects, by name. Hidden files are skipped.
+fn list_dir(dir: &Path) -> Result<Vec<(String, PathBuf, bool)>, String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            "Brightwork isn't allowed to see your photos yet.".to_string()
+        } else {
+            format!("Can't open this folder: {e}")
+        }
+    })?;
+    let exts = brightwork_core::io::OPEN_EXTS;
+    let mut v: Vec<(String, PathBuf, bool)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                return None;
+            }
+            let p = e.path();
+            let is_dir = p.is_dir();
+            let ok = is_dir || p.extension().and_then(|x| x.to_str()).is_some_and(|x| exts.contains(&x.to_ascii_lowercase().as_str()));
+            ok.then_some((name, p, is_dir))
+        })
+        .collect();
+    v.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+    Ok(v)
 }
 
 fn reset_adjust(a: &Adjustment) -> Adjustment {

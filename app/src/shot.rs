@@ -92,6 +92,7 @@ impl App {
                     }
                     "apply" => self.apply_free_transform(),
                     "caf" => self.content_aware_fill(ctx),
+                    "sheet" => self.sheet = true,
                     "star" => {
                         use brightwork_core::shapes::{draw, ShapeKind, ShapeStyle};
                         self.edit("Shape", |d| {

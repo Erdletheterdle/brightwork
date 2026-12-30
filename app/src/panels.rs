@@ -63,6 +63,8 @@ fn icon_button(ui: &mut egui::Ui, action: Action, enabled: bool, tip: &str, touc
 pub fn menu_bar(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     egui::Panel::top("menu").show(ui, |ui| {
+        // on a narrow screen the menus scroll sideways instead of being cut off
+        egui::ScrollArea::horizontal().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
             let has = !app.tabs.is_empty();
             ui.menu_button("File", |ui| {
@@ -262,6 +264,7 @@ pub fn menu_bar(app: &mut App, ui: &mut egui::Ui) {
                     app.dialog = Some(Dialog::About);
                 }
             });
+        });
         });
     });
 }
@@ -655,6 +658,73 @@ pub fn tool_bar(app: &mut App, ui: &mut egui::Ui) {
             });
             ui.add_space(10.0);
             colors(app, ui, side);
+        });
+    });
+}
+
+/// Phone layout: one scrolling row of tools along the bottom, with the colours and a Layers button.
+pub fn tool_strip(app: &mut App, ui: &mut egui::Ui) {
+    let side = 48.0;
+    let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(6, 6));
+    egui::Panel::bottom("tools").resizable(false).frame(frame).exact_size(side + 12.0).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            // Layers toggle stays put on the right; tools scroll on the left
+            let right = side * 3.0 + 16.0;
+            egui::ScrollArea::horizontal()
+                .max_width(ui.available_width() - right)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for t in Tool::ALL.iter() {
+                            let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+                            let selected = app.tool == *t;
+                            let vis = ui.style().interact_selectable(&resp, selected);
+                            if selected {
+                                ui.painter().rect_filled(rect, 8.0, ui.visuals().selection.bg_fill);
+                            }
+                            let color = if selected { ui.visuals().selection.stroke.color } else { vis.fg_stroke.color };
+                            icons::paint_tool(ui.painter(), rect.shrink(4.0), *t, color);
+                            if resp.clicked() && app.tool != *t {
+                                if let Some(tab) = app.tab_mut() {
+                                    canvas::cancel_interaction(tab);
+                                }
+                                app.tool = *t;
+                            }
+                        }
+                    });
+                });
+            ui.separator();
+            ui.spacing_mut().interact_size = vec2(side * 0.8, side * 0.8);
+            ui.color_edit_button_srgba_unmultiplied(&mut app.primary);
+            let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+            let on = app.sheet;
+            if on {
+                ui.painter().rect_filled(rect, 8.0, ui.visuals().selection.bg_fill);
+            }
+            let c = if on { ui.visuals().selection.stroke.color } else { ui.visuals().text_color() };
+            // three stacked sheets: "layers"
+            for i in 0..3 {
+                let y = rect.center().y + 8.0 - i as f32 * 8.0;
+                let r = egui::Rect::from_center_size(egui::pos2(rect.center().x, y), vec2(26.0, 9.0));
+                ui.painter().rect_filled(r, 2.0, if on { ui.visuals().selection.bg_fill } else { ui.visuals().panel_fill });
+                ui.painter().rect_stroke(r, 2.0, egui::Stroke::new(1.6, c), egui::StrokeKind::Middle);
+            }
+            if resp.clicked() {
+                app.sheet = !app.sheet;
+            }
+        });
+    });
+}
+
+/// Phone layout: layers, history and colour swatches in a sheet above the tools.
+pub fn sheet(app: &mut App, ui: &mut egui::Ui) {
+    let h = (ui.ctx().content_rect().height() * 0.42).max(240.0);
+    egui::Panel::bottom("sheet").resizable(false).exact_size(h).show(ui, |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            egui::CollapsingHeader::new(RichText::new("Layers").strong()).default_open(true).show(ui, |ui| layers(app, ui));
+            egui::CollapsingHeader::new(RichText::new("Colours").strong()).default_open(false).show(ui, |ui| colors(app, ui, 64.0));
+            egui::CollapsingHeader::new(RichText::new("History").strong()).default_open(false).show(ui, |ui| history(app, ui));
         });
     });
 }

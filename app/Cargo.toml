@@ -3,9 +3,25 @@ name = "brightwork"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "brightwork_app"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "brightwork"
+path = "src/main.rs"
+
 [dependencies]
-arboard = "3.7.0"
 brightwork-core = { version = "0.1.0", path = "../core" }
-eframe = { version = "0.38.1", features = ["glow", "persistence"] }
 image = "0.25.10"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+eframe = { version = "0.38.1", features = ["glow", "persistence"] }
 rfd = "0.18.0"
+arboard = "3.7.0"
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "persistence", "android-native-activity", "default_fonts"] }
+android-activity = { version = "0.6.2", features = ["native-activity"] }
+jni = "0.21"
+

@@ -106,6 +106,10 @@ pub struct App {
     pub preview_gen: u64,
     pub toast: Option<(String, Instant, bool)>,
     pub touch_mode: bool,
+    /// Phone-sized window: tools along the bottom, layers in a pull-up sheet.
+    pub compact: bool,
+    /// Compact layout: the layers/history sheet is open.
+    pub sheet: bool,
     touch_mode_auto: bool,
     pub export: ExportOptions,
     pub recent: Vec<PathBuf>,
@@ -137,7 +141,9 @@ impl App {
             preview_job: None,
             preview_gen: 0,
             toast: None,
-            touch_mode: stored("touch_mode").as_deref() == Some("1"),
+            touch_mode: stored("touch_mode").as_deref() == Some("1") || cfg!(target_os = "android"),
+            compact: false,
+            sheet: false,
             touch_mode_auto: stored("touch_mode_auto").as_deref() != Some("0"),
             export: ExportOptions::default(),
             recent: stored("recent").map(|s| s.lines().map(PathBuf::from).collect()).unwrap_or_default(),
@@ -200,14 +206,13 @@ impl App {
     }
 
     pub fn open_dialog(&mut self, ctx: &egui::Context) {
-        let mut d = rfd::FileDialog::new().add_filter("Pictures and projects", io::OPEN_EXTS).add_filter("All files", &["*"]);
-        if let Some(dir) = &self.last_dir {
-            d = d.set_directory(dir);
+        if !crate::platform::HAS_FILE_DIALOGS {
+            let start = self.last_dir.clone().filter(|d| d.is_dir()).unwrap_or_else(|| crate::platform::browse_places()[0].1.clone());
+            self.dialog = Some(Dialog::browse(start));
+            return;
         }
-        if let Some(files) = d.pick_files() {
-            for f in files {
-                self.open_path(ctx, f);
-            }
+        for f in crate::platform::pick_open(self.last_dir.as_ref(), io::OPEN_EXTS) {
+            self.open_path(ctx, f);
         }
     }
 
@@ -238,11 +243,7 @@ impl App {
             Some(t) => t,
             None => {
                 let stem = Path::new(&tab.title).file_stem().and_then(|s| s.to_str()).unwrap_or("Untitled").to_string();
-                let mut d = rfd::FileDialog::new().add_filter("Brightwork project", &[io::PROJECT_EXT]).set_file_name(format!("{stem}.{}", io::PROJECT_EXT));
-                if let Some(dir) = &self.last_dir {
-                    d = d.set_directory(dir);
-                }
-                match d.save_file() {
+                match crate::platform::pick_save(self.last_dir.as_ref(), &format!("{stem}.{}", io::PROJECT_EXT), &[("Brightwork project", &[io::PROJECT_EXT])]) {
                     Some(p) => p,
                     None => return false,
                 }
@@ -256,21 +257,29 @@ impl App {
     pub fn export_as(&mut self, ctx: &egui::Context) {
         let Some(tab) = self.tab() else { return };
         let stem = Path::new(&tab.title).file_stem().and_then(|s| s.to_str()).unwrap_or("Untitled").to_string();
-        let mut d = rfd::FileDialog::new()
-            .add_filter("PNG", &["png"])
-            .add_filter("JPEG", &["jpg", "jpeg"])
-            .add_filter("WebP (lossless)", &["webp"])
-            .add_filter("TIFF", &["tif", "tiff"])
-            .add_filter("BMP", &["bmp"])
-            .add_filter("GIF", &["gif"])
-            .add_filter("TGA", &["tga"])
-            .add_filter("QOI", &["qoi"])
-            .add_filter("Icon", &["ico"])
-            .set_file_name(format!("{stem}.png"));
-        if let Some(dir) = &self.last_dir {
-            d = d.set_directory(dir);
+        if !crate::platform::HAS_FILE_DIALOGS {
+            self.dialog = Some(Dialog::ExportFormat(stem));
+            return;
         }
-        if let Some(mut p) = d.save_file() {
+        let filters: &[(&str, &[&str])] = &[
+            ("PNG", &["png"]),
+            ("JPEG", &["jpg", "jpeg"]),
+            ("WebP (lossless)", &["webp"]),
+            ("TIFF", &["tif", "tiff"]),
+            ("BMP", &["bmp"]),
+            ("GIF", &["gif"]),
+            ("TGA", &["tga"]),
+            ("QOI", &["qoi"]),
+            ("Icon", &["ico"]),
+        ];
+        if let Some(p) = crate::platform::pick_save(self.last_dir.as_ref(), &format!("{stem}.png"), filters) {
+            self.export_to(ctx, p);
+        }
+    }
+
+    /// Export to a chosen path (asks for JPEG quality first).
+    pub fn export_to(&mut self, ctx: &egui::Context, mut p: PathBuf) {
+        {
             if p.extension().is_none() {
                 p.set_extension("png");
             }
@@ -455,8 +464,7 @@ impl App {
             self.error("Nothing is selected.");
             return false;
         };
-        let data = arboard::ImageData { width: img.width() as usize, height: img.height() as usize, bytes: img.into_raw().into() };
-        match arboard::Clipboard::new().and_then(|mut c| c.set_image(data)) {
+        match crate::platform::copy_image(img) {
             Ok(()) => {
                 self.say("Copied");
                 true
@@ -504,10 +512,7 @@ impl App {
 
     /// Paste an image from the clipboard as a new layer (or a new document if none is open).
     pub fn paste(&mut self, as_new_document: bool) {
-        let img = match arboard::Clipboard::new().and_then(|mut c| c.get_image()) {
-            Ok(i) => RgbaImage::from_raw(i.width as u32, i.height as u32, i.bytes.into_owned()),
-            Err(_) => None,
-        };
+        let img = crate::platform::paste_image();
         let Some(img) = img else {
             self.error("There's no picture on the clipboard.");
             return;
@@ -917,12 +922,20 @@ impl eframe::App for App {
         self.handle_close_request(&ctx);
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.title()));
 
+        self.compact = ctx.content_rect().width() < 700.0;
         crate::panels::menu_bar(self, ui);
         crate::panels::top_bar(self, ui);
-        crate::panels::status_bar(self, ui);
-        crate::panels::tool_bar(self, ui);
-        if self.show_right_panel && !self.tabs.is_empty() {
-            crate::panels::right_panel(self, ui);
+        if self.compact {
+            crate::panels::tool_strip(self, ui);
+            if self.sheet && !self.tabs.is_empty() {
+                crate::panels::sheet(self, ui);
+            }
+        } else {
+            crate::panels::status_bar(self, ui);
+            crate::panels::tool_bar(self, ui);
+            if self.show_right_panel && !self.tabs.is_empty() {
+                crate::panels::right_panel(self, ui);
+            }
         }
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_gray(38))).show(ui, |ui| {
             if self.tabs.is_empty() {

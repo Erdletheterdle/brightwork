@@ -24,6 +24,8 @@ pub fn system_fonts() -> Vec<(String, PathBuf)> {
         if let Ok(home) = std::env::var("HOME") {
             dirs.push(Path::new(&home).join("Library/Fonts"));
         }
+    } else if cfg!(target_os = "android") {
+        dirs.push(PathBuf::from("/system/fonts"));
     } else {
         dirs.extend(["/usr/share/fonts", "/usr/local/share/fonts"].map(PathBuf::from));
     }

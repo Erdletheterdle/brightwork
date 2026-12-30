@@ -43,14 +43,7 @@ fn alive(pid: u32) -> bool {
 }
 
 pub fn dir() -> PathBuf {
-    let base = if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
-    } else {
-        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-    };
-    base.unwrap_or_else(std::env::temp_dir).join("Brightwork").join("recovery")
+    crate::platform::data_dir().unwrap_or_else(std::env::temp_dir).join("Brightwork").join("recovery")
 }
 
 /// Write one document's recovery copy (call from a worker thread).
