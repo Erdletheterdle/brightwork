@@ -924,13 +924,17 @@ impl eframe::App for App {
 
         self.compact = ctx.content_rect().width() < 700.0;
         crate::panels::menu_bar(self, ui);
-        crate::panels::top_bar(self, ui);
         if self.compact {
+            crate::panels::compact_top_bar(self, ui);
             crate::panels::tool_strip(self, ui);
+            if !self.tabs.is_empty() {
+                crate::panels::compact_options(self, ui);
+            }
             if self.sheet && !self.tabs.is_empty() {
                 crate::panels::sheet(self, ui);
             }
         } else {
+            crate::panels::top_bar(self, ui);
             crate::panels::status_bar(self, ui);
             crate::panels::tool_bar(self, ui);
             if self.show_right_panel && !self.tabs.is_empty() {
@@ -941,7 +945,9 @@ impl eframe::App for App {
             if self.tabs.is_empty() {
                 crate::panels::welcome(self, ui);
             } else {
-                crate::panels::tab_strip(self, ui);
+                if !(self.compact && self.tabs.len() == 1) {
+                    crate::panels::tab_strip(self, ui);
+                }
                 crate::canvas::show(self, ui);
             }
         });

@@ -61,11 +61,17 @@ fn icon_button(ui: &mut egui::Ui, action: Action, enabled: bool, tip: &str, touc
 }
 
 pub fn menu_bar(app: &mut App, ui: &mut egui::Ui) {
-    let ctx = ui.ctx().clone();
+    if app.compact {
+        return; // phones get the menus under the ☰ button in the top bar
+    }
     egui::Panel::top("menu").show(ui, |ui| {
-        // on a narrow screen the menus scroll sideways instead of being cut off
-        egui::ScrollArea::horizontal().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-        egui::MenuBar::new().ui(ui, |ui| {
+        egui::MenuBar::new().ui(ui, |ui| menus(app, ui));
+    });
+}
+
+/// Every menu, File to Help: the desktop menu bar, or inside the ☰ button on a phone.
+pub fn menus(app: &mut App, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
             let has = !app.tabs.is_empty();
             ui.menu_button("File", |ui| {
                 if ui.button("New…").clicked() {
@@ -264,9 +270,6 @@ pub fn menu_bar(app: &mut App, ui: &mut egui::Ui) {
                     app.dialog = Some(Dialog::About);
                 }
             });
-        });
-        });
-    });
 }
 
 fn cmd(k: egui::Key) -> egui::KeyboardShortcut {
@@ -662,8 +665,116 @@ pub fn tool_bar(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
-/// Phone layout: one scrolling row of tools along the bottom, with the colours and a Layers button.
+/// Phone layout, top: ☰ menu, open, undo/redo, the picture's name, fit and export.
+pub fn compact_top_bar(app: &mut App, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    egui::Panel::top("options").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.menu_button(RichText::new("☰").size(28.0), |ui| {
+                ui.set_min_width(230.0);
+                menus(app, ui);
+            });
+            if icon_button(ui, Action::Open, true, "Open", true) {
+                app.open_dialog(&ctx);
+            }
+            let (cu, cr) = app.tab().map_or((false, false), |t| (t.history.can_undo(), t.history.can_redo()));
+            if icon_button(ui, Action::Undo, cu, "Undo", true) {
+                app.undo();
+            }
+            if icon_button(ui, Action::Redo, cr, "Redo", true) {
+                app.redo();
+            }
+            let has = !app.tabs.is_empty();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if has && ui.add(egui::Button::new(RichText::new("Export").strong()).min_size(vec2(72.0, 44.0))).clicked() {
+                    app.export_as(&ctx);
+                }
+                if let Some(t) = app.tab_mut() {
+                    if icon_button(ui, Action::Fit, true, "Fit on screen", true) {
+                        t.view.fit_pending = true;
+                    }
+                }
+                if let Some(t) = app.tab() {
+                    let name = if t.dirty() { format!("{} •", t.title) } else { t.title.clone() };
+                    ui.add(egui::Label::new(RichText::new(name).weak()).truncate());
+                }
+            });
+        });
+    });
+}
+
+/// Phone layout: the current tool's settings in their own row above the tools.
+pub fn compact_options(app: &mut App, ui: &mut egui::Ui) {
+    egui::Panel::bottom("tooloptions").show(ui, |ui| {
+        egui::ScrollArea::horizontal().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            ui.horizontal(|ui| tool_options(app, ui));
+        });
+    });
+}
+
+/// Phone layout, bottom: every tool in two rows (no hidden scrolling), the colour, and the Layers button.
 pub fn tool_strip(app: &mut App, ui: &mut egui::Ui) {
+    const COLS: usize = 10;
+    let gap = 3.0;
+    let width = ui.ctx().content_rect().width() - 12.0;
+    let side = ((width - gap * (COLS as f32 - 1.0)) / COLS as f32).min(56.0).floor();
+    let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(6, 6));
+    egui::Panel::bottom("tools").resizable(false).frame(frame).exact_size(side * 2.0 + gap + 12.0).show(ui, |ui| {
+        ui.spacing_mut().item_spacing = vec2(gap, gap);
+        egui::Grid::new(("toolstrip", side as i32)).spacing(vec2(gap, gap)).min_col_width(side).min_row_height(side).show(ui, |ui| {
+            let n = Tool::ALL.len();
+            for i in 0..COLS * 2 {
+                if i < n {
+                    let t = Tool::ALL[i];
+                    let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+                    let selected = app.tool == t;
+                    let vis = ui.style().interact_selectable(&resp, selected);
+                    if selected {
+                        ui.painter().rect_filled(rect, 8.0, ui.visuals().selection.bg_fill);
+                    }
+                    let color = if selected { ui.visuals().selection.stroke.color } else { vis.fg_stroke.color };
+                    icons::paint_tool(ui.painter(), rect.shrink(side * 0.08), t, color);
+                    if resp.clicked() && app.tool != t {
+                        if let Some(tab) = app.tab_mut() {
+                            canvas::cancel_interaction(tab);
+                        }
+                        app.tool = t;
+                    }
+                } else if i == COLS * 2 - 2 {
+                    ui.spacing_mut().interact_size = vec2(side - 6.0, side - 6.0);
+                    ui.color_edit_button_srgba_unmultiplied(&mut app.primary);
+                } else if i == COLS * 2 - 1 {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+                    let on = app.sheet;
+                    if on {
+                        ui.painter().rect_filled(rect, 8.0, ui.visuals().selection.bg_fill);
+                    }
+                    let c = if on { ui.visuals().selection.stroke.color } else { ui.visuals().text_color() };
+                    // three stacked sheets: "layers"
+                    for k in 0..3 {
+                        let y = rect.center().y + side * 0.17 - k as f32 * side * 0.17;
+                        let r = egui::Rect::from_center_size(egui::pos2(rect.center().x, y), vec2(side * 0.55, side * 0.19));
+                        ui.painter().rect_filled(r, 2.0, if on { ui.visuals().selection.bg_fill } else { ui.visuals().panel_fill });
+                        ui.painter().rect_stroke(r, 2.0, egui::Stroke::new(1.6, c), egui::StrokeKind::Middle);
+                    }
+                    if resp.clicked() {
+                        app.sheet = !app.sheet;
+                    }
+                } else {
+                    ui.allocate_exact_size(vec2(side, side), Sense::hover());
+                }
+                if i % COLS == COLS - 1 {
+                    ui.end_row();
+                }
+            }
+        });
+    });
+}
+
+/// (old one-row strip, replaced by the two-row grid above)
+#[allow(dead_code)]
+fn tool_strip_row(app: &mut App, ui: &mut egui::Ui) {
     let side = 48.0;
     let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(6, 6));
     egui::Panel::bottom("tools").resizable(false).frame(frame).exact_size(side + 12.0).show(ui, |ui| {
