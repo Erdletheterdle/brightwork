@@ -280,6 +280,22 @@ fn layer_menu(app: &mut App, ui: &mut egui::Ui) {
             app.edit(label, |d| Ok(f(d)));
         }
     }
+    ui.menu_button("New adjustment layer", |ui| {
+        if let Some(a) = crate::dialogs::adjustment_layer_menu(ui) {
+            app.add_adjustment_layer(a);
+        }
+    });
+    let (clip, is_adj) = app.tab().map_or((false, false), |t| (t.doc.active_layer().clip, t.doc.active_layer().is_adjustment()));
+    if ui.button(if clip { "Release clipping mask" } else { "Clip to layer below" }).clicked() {
+        app.edit("Clipping mask", |d| {
+            let l = d.active_layer_mut();
+            l.clip = !l.clip;
+            Ok(true)
+        });
+    }
+    if is_adj && ui.button("Edit adjustment…").clicked() {
+        app.edit_adjustment_layer();
+    }
     ui.separator();
     for (label, t) in [("Flip layer horizontally", transform::Turn::FlipH), ("Flip layer vertically", transform::Turn::FlipV), ("Rotate layer 180°", transform::Turn::Half)] {
         if ui.button(label).clicked() && !app.layer_locked() {
@@ -307,7 +323,7 @@ fn layer_menu(app: &mut App, ui: &mut egui::Ui) {
             Ok(true)
         });
     }
-    if ui.add_enabled(has_mask, egui::Button::new("Apply mask")).clicked() {
+    if ui.add_enabled(has_mask && !is_adj, egui::Button::new("Apply mask")).clicked() {
         app.edit("Apply mask", |d| {
             let l = d.active_layer_mut();
             if let Some(m) = l.mask.take() {
@@ -547,7 +563,7 @@ fn colors(app: &mut App, ui: &mut egui::Ui, side: f32) {
         ui.spacing_mut().item_spacing.x = 4.0;
         // drawn by hand: the touch style's minimum button size would make these wider than the column
         let size = vec2(side - 2.0, side * 0.6);
-        let mut small = |ui: &mut egui::Ui, glyph: &str, tip: &str| {
+        let small = |ui: &mut egui::Ui, glyph: &str, tip: &str| {
             let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
             let v = ui.style().interact(&resp);
             ui.painter().rect_filled(rect, 4.0, v.bg_fill);
@@ -618,7 +634,7 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
     for i in (0..tab.doc.layers.len()).rev() {
         let active = i == tab.doc.active;
         let layer = &tab.doc.layers[i];
-        let (visible, locked, name, has_mask) = (layer.visible, layer.locked, layer.name.clone(), layer.mask.is_some());
+        let (visible, locked, name, has_mask, is_adj, clip) = (layer.visible, layer.locked, layer.name.clone(), layer.mask.is_some(), layer.is_adjustment(), layer.clip);
         ui.horizontal(|ui| {
             ui.set_min_height(row_h);
             if ui.add(egui::Button::new(if visible { "👁" } else { "–" }).min_size(vec2(row_h, row_h)).selected(visible)).on_hover_text("Show or hide").clicked() {
@@ -635,7 +651,7 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
                     t.commit(if locked { "Unlock layer" } else { "Lock layer" }, before);
                 }));
             }
-            let label = if has_mask { format!("{name}  ◑") } else { name.clone() };
+            let label = format!("{}{}{name}{}", if clip { "↳ " } else { "" }, if is_adj { "◐ " } else { "" }, if has_mask && !is_adj { "  ▣" } else { "" });
             let resp = ui.add_sized(vec2(ui.available_width(), row_h), egui::Button::selectable(active, label));
             if resp.clicked() {
                 tab.doc.active = i;
@@ -684,14 +700,32 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
         tab.doc.active_layer_mut().blend = blend;
         tab.commit("Blend mode", before);
     }
+    let is_adj = tab.doc.active_layer().is_adjustment();
     if tab.doc.active_layer().mask.is_some() {
-        let mut on = tab.doc.active_layer().mask_enabled;
-        if ui.checkbox(&mut on, "Use layer mask").changed() {
-            let before = tab.doc.clone();
-            tab.doc.active_layer_mut().mask_enabled = on;
-            tab.commit("Layer mask", before);
-        }
+        ui.horizontal_wrapped(|ui| {
+            let mut on = tab.doc.active_layer().mask_enabled;
+            if ui.checkbox(&mut on, "Use mask").changed() {
+                let before = tab.doc.clone();
+                tab.doc.active_layer_mut().mask_enabled = on;
+                tab.commit("Layer mask", before);
+            }
+            if !is_adj {
+                ui.checkbox(&mut tab.edit_mask, "Paint on mask").on_hover_text("Brush and eraser change the mask: black hides, white shows");
+            }
+        });
     }
+    let mut clip = tab.doc.active_layer().clip;
+    let edit_adj = ui
+        .horizontal_wrapped(|ui| {
+            if ui.checkbox(&mut clip, "Clip to layer below").on_hover_text("Only show where the layer below has pixels").changed() {
+                let before = tab.doc.clone();
+                tab.doc.active_layer_mut().clip = clip;
+                tab.commit("Clipping mask", before);
+            }
+            is_adj && ui.button("Edit adjustment…").clicked()
+        })
+        .inner;
+    let mut new_adj = None;
     ui.horizontal_wrapped(|ui| {
         let buttons: [(&str, &str, fn(&mut Document) -> bool); 6] = [
             ("＋", "New layer", |d| {
@@ -707,12 +741,26 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
             ("⤓", "Merge down", |d| d.merge_down()),
             ("🗑", "Delete layer", |d| d.delete_layer()),
         ];
+        ui.menu_button("◐", |ui| {
+            ui.label(RichText::new("New adjustment layer").strong());
+            if let Some(a) = crate::dialogs::adjustment_layer_menu(ui) {
+                new_adj = Some(a);
+            }
+        })
+        .response
+        .on_hover_text("New adjustment layer");
         for (icon, label, f) in buttons {
             if ui.add(egui::Button::new(icon).min_size(vec2(row_h, row_h))).on_hover_text(label).clicked() {
                 app.edit(label, |d| Ok(f(d)));
             }
         }
     });
+    if let Some(a) = new_adj {
+        app.add_adjustment_layer(a);
+    }
+    if edit_adj {
+        app.edit_adjustment_layer();
+    }
 }
 
 fn history(app: &mut App, ui: &mut egui::Ui) {

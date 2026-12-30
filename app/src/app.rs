@@ -33,6 +33,8 @@ pub struct Tab {
     pub autosaved: u64,
     /// Cached marching-ants outline and the selection it was made from.
     pub outline: Option<(usize, Vec<[(u32, u32); 2]>)>,
+    /// Paint tools work on the active layer's mask instead of its pixels.
+    pub edit_mask: bool,
     /// A layer property being dragged (opacity): the document before, committed when the drag ends.
     pub pending: Option<(String, Document)>,
 }
@@ -55,6 +57,7 @@ impl Tab {
             autosaved: 0,
             outline: None,
             pending: None,
+            edit_mask: false,
         }
     }
 
@@ -317,7 +320,29 @@ impl App {
         }
     }
 
+    /// Will painting go to the active layer's mask? (Always for adjustment layers; otherwise when chosen in the Layers panel.)
+    pub fn paints_mask(&self) -> bool {
+        self.tab().is_some_and(|t| {
+            let l = t.doc.active_layer();
+            l.mask.is_some() && (t.edit_mask || l.is_adjustment())
+        })
+    }
+
+    /// Refuse pixel edits on adjustment layers (they have no pixels), with a hint.
+    pub fn no_pixels(&mut self) -> bool {
+        let adj = self.tab().is_some_and(|t| t.doc.active_layer().is_adjustment());
+        if adj {
+            self.error("This is an adjustment layer: it has no pixels. Pick a normal layer, or paint on its mask to limit where it applies.");
+        }
+        adj
+    }
+
+    /// The active layer can't take a pixel edit (locked, or an adjustment layer). Says why.
     pub fn layer_locked(&mut self) -> bool {
+        self.lock_only() || self.no_pixels()
+    }
+
+    pub fn lock_only(&mut self) -> bool {
         let locked = self.tab().is_some_and(|t| t.doc.active_layer().locked);
         if locked {
             self.error("This layer is locked. Unlock it in the Layers panel to change it.");

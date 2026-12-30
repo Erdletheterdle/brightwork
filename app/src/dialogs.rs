@@ -6,7 +6,7 @@ use brightwork_core::adjust::{self, Adjustment, Channel};
 use brightwork_core::filter::{self, Filter};
 use brightwork_core::text::{self, Align};
 use brightwork_core::transform::{self, Anchor, Resample};
-use brightwork_core::{selection, Layer};
+use brightwork_core::{selection, Document, Layer};
 use eframe::egui::{self, vec2, Color32, RichText, Sense};
 use image::{GrayImage, RgbaImage};
 use std::path::PathBuf;
@@ -53,6 +53,8 @@ pub enum Dialog {
     Feather(f32),
     Grow(i32),
     Effect { effect: Effect, sent: Option<Effect>, preview: bool },
+    /// Editing an adjustment layer's settings: changes show live; Cancel puts `before` back.
+    AdjustLayer { layer_id: u64, effect: Effect, before: Document, label: &'static str },
     Text { x: f32, y: f32, text: String },
     RenameLayer(String),
     JpegQuality(PathBuf),
@@ -85,6 +87,36 @@ impl Dialog {
 }
 
 impl App {
+    /// Add an adjustment layer above the active layer (masked to the selection, if any) and open its settings.
+    pub fn add_adjustment_layer(&mut self, adj: Adjustment) {
+        let Some(t) = self.tab_mut() else { return };
+        let before = t.doc.clone();
+        let name = Effect::Adjust(adj.clone()).name().to_string();
+        let mut l = Layer::adjustment(name, adj.clone());
+        l.mask = Some(t.doc.selection.clone().unwrap_or_else(|| Arc::new(selection::all(t.doc.width, t.doc.height))));
+        let layer_id = l.id;
+        t.doc.add_layer(l);
+        t.doc.selection = None;
+        t.refresh();
+        let has_settings = Effect::Adjust(adj.clone()).has_settings();
+        if has_settings {
+            self.dialog = Some(Dialog::AdjustLayer { layer_id, effect: Effect::Adjust(adj), before, label: "New adjustment layer" });
+        } else if let Some(t) = self.tab_mut() {
+            t.commit("New adjustment layer", before);
+        }
+    }
+
+    /// Re-open the settings of the active adjustment layer.
+    pub fn edit_adjustment_layer(&mut self) {
+        let Some(t) = self.tab() else { return };
+        let l = t.doc.active_layer();
+        if let Some(a) = &l.adjustment {
+            if Effect::Adjust(a.clone()).has_settings() {
+                self.dialog = Some(Dialog::AdjustLayer { layer_id: l.id, effect: Effect::Adjust(a.clone()), before: t.doc.clone(), label: "Edit adjustment layer" });
+            }
+        }
+    }
+
     pub fn open_effect(&mut self, ctx: &egui::Context, effect: Effect) {
         if self.layer_locked() {
             return;
@@ -98,9 +130,9 @@ impl App {
     }
 }
 
-pub fn adjustment_menu(ui: &mut egui::Ui) -> Option<Effect> {
+fn adjustment_items() -> Vec<(&'static str, Adjustment)> {
     use adjust::*;
-    let items: Vec<(&str, Adjustment)> = vec![
+    vec![
         ("Brightness and contrast…", Adjustment::BrightnessContrast(BrightnessContrast::default())),
         ("Exposure…", Adjustment::Exposure(Exposure::default())),
         ("Levels…", Adjustment::Levels(Levels::default())),
@@ -117,7 +149,22 @@ pub fn adjustment_menu(ui: &mut egui::Ui) -> Option<Effect> {
         ("Posterize…", Adjustment::Posterize(Posterize::default())),
         ("Desaturate", Adjustment::Desaturate),
         ("Invert", Adjustment::Invert),
-    ];
+    ]
+}
+
+/// Adjustments that can be adjustment layers.
+pub fn adjustment_layer_menu(ui: &mut egui::Ui) -> Option<Adjustment> {
+    let mut out = None;
+    for (label, a) in adjustment_items() {
+        if brightwork_core::document::can_be_layer(&a) && ui.button(label.trim_end_matches('…')).clicked() {
+            out = Some(a);
+        }
+    }
+    out
+}
+
+pub fn adjustment_menu(ui: &mut egui::Ui) -> Option<Effect> {
+    let items = adjustment_items();
     let mut out = None;
     for (label, a) in items {
         if ui.button(label).clicked() {
@@ -129,7 +176,6 @@ pub fn adjustment_menu(ui: &mut egui::Ui) -> Option<Effect> {
     }
     ui.separator();
     if ui.button("Auto levels").clicked() {
-        out = Some(Effect::Adjust(Adjustment::Levels(Levels::default()))).map(|_| Effect::Adjust(Adjustment::Invert)).and(None);
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("auto-levels"), true));
     }
     out
@@ -604,6 +650,35 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
                 keep = !(ok || cancel);
             });
+        }
+        Dialog::AdjustLayer { layer_id, effect, before, label } => {
+            let mut ok = false;
+            let mut cancel = false;
+            let mut changed = false;
+            egui::Window::new(format!("{} (adjustment layer)", effect.name())).collapsible(false).resizable(false).default_pos(ctx.content_rect().right_top() + vec2(-420.0, 90.0)).show(ctx, |ui| {
+                changed = effect_settings(ui, effect, touch);
+                ui.label(RichText::new("Changes everything below this layer. Paint on its mask (black hides) to limit where.").weak());
+                (ok, cancel) = ok_cancel(ui, "OK", touch);
+            });
+            let id = *layer_id;
+            if let (true, Some(t), Effect::Adjust(a)) = (changed, app.tab_mut(), &*effect) {
+                if let Some(l) = t.doc.layers.iter_mut().find(|l| l.id == id) {
+                    l.adjustment = Some(a.clone());
+                }
+                t.refresh();
+            }
+            if ok || cancel {
+                keep = false;
+                if let Some(t) = app.tab_mut() {
+                    let before = std::mem::replace(before, Document::new(1, 1, [0; 4]).unwrap());
+                    if ok {
+                        t.commit(label, before);
+                    } else {
+                        t.doc = before;
+                        t.refresh();
+                    }
+                }
+            }
         }
         Dialog::Effect { effect, sent, preview } => {
             let title = effect.name().to_string();

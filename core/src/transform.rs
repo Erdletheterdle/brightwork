@@ -74,7 +74,9 @@ fn resize_gray(m: &GrayImage, w: u32, h: u32) -> GrayImage {
 pub fn resize(doc: &mut Document, w: u32, h: u32, how: Resample) -> Result<(), DocError> {
     check_size(w, h)?;
     for l in &mut doc.layers {
-        l.pixels = Arc::new(resize_rgba(&l.pixels, w, h, how));
+        if !l.is_adjustment() {
+            l.pixels = Arc::new(resize_rgba(&l.pixels, w, h, how));
+        }
         if let Some(m) = &l.mask {
             l.mask = Some(Arc::new(resize_gray(m, w, h)));
         }
@@ -107,10 +109,12 @@ pub fn canvas_size(doc: &mut Document, w: u32, h: u32, anchor: Anchor, fill: [u8
     };
     let (dx, dy) = (off(doc.width, w, anchor.0), off(doc.height, h, anchor.1));
     for (i, l) in doc.layers.iter_mut().enumerate() {
-        let bg = if i == 0 { fill } else { [0, 0, 0, 0] };
-        let mut out = RgbaImage::from_pixel(w, h, Rgba(bg));
-        imageops::replace(&mut out, l.pixels.as_ref(), dx, dy);
-        l.pixels = Arc::new(out);
+        if !l.is_adjustment() {
+            let bg = if i == 0 { fill } else { [0, 0, 0, 0] };
+            let mut out = RgbaImage::from_pixel(w, h, Rgba(bg));
+            imageops::replace(&mut out, l.pixels.as_ref(), dx, dy);
+            l.pixels = Arc::new(out);
+        }
         if let Some(m) = &l.mask {
             let mut out = GrayImage::from_pixel(w, h, Luma([255]));
             imageops::replace(&mut out, m.as_ref(), dx, dy);
@@ -131,7 +135,9 @@ pub fn crop(doc: &mut Document, r: Rect) -> Result<(), DocError> {
     let r = r.intersect(&doc.bounds());
     check_size(r.w, r.h)?;
     for l in &mut doc.layers {
-        l.pixels = Arc::new(imageops::crop_imm(l.pixels.as_ref(), r.x, r.y, r.w, r.h).to_image());
+        if !l.is_adjustment() {
+            l.pixels = Arc::new(imageops::crop_imm(l.pixels.as_ref(), r.x, r.y, r.w, r.h).to_image());
+        }
         if let Some(m) = &l.mask {
             l.mask = Some(Arc::new(imageops::crop_imm(m.as_ref(), r.x, r.y, r.w, r.h).to_image()));
         }
@@ -163,7 +169,9 @@ fn turn_buf<P: image::Pixel + 'static>(img: &ImageBuffer<P, Vec<P::Subpixel>>, t
 
 pub fn turn(doc: &mut Document, t: Turn) {
     for l in &mut doc.layers {
-        l.pixels = Arc::new(turn_buf(l.pixels.as_ref(), t));
+        if !l.is_adjustment() {
+            l.pixels = Arc::new(turn_buf(l.pixels.as_ref(), t));
+        }
         if let Some(m) = &l.mask {
             l.mask = Some(Arc::new(turn_buf(m.as_ref(), t)));
         }
@@ -178,6 +186,9 @@ pub fn turn(doc: &mut Document, t: Turn) {
 pub fn turn_layer(doc: &mut Document, t: Turn) {
     let (w, h) = (doc.width, doc.height);
     let l = doc.active_layer_mut();
+    if l.is_adjustment() {
+        return;
+    }
     let turned = turn_buf(l.pixels.as_ref(), t);
     if turned.dimensions() == (w, h) {
         l.pixels = Arc::new(turned);
@@ -249,7 +260,9 @@ pub fn rotate(doc: &mut Document, degrees: f32, expand: bool, fill: [u8; 4]) -> 
     };
     check_size(w, h)?;
     for (i, l) in doc.layers.iter_mut().enumerate() {
-        l.pixels = Arc::new(rotate_rgba(&l.pixels, degrees, w, h, (i == 0).then_some(fill)));
+        if !l.is_adjustment() {
+            l.pixels = Arc::new(rotate_rgba(&l.pixels, degrees, w, h, (i == 0).then_some(fill)));
+        }
         l.mask = None;
     }
     doc.selection = None;
@@ -262,6 +275,9 @@ pub fn rotate(doc: &mut Document, degrees: f32, expand: bool, fill: [u8; 4]) -> 
 pub fn offset_layer(doc: &mut Document, dx: i64, dy: i64) {
     let (w, h) = (doc.width, doc.height);
     let l = doc.active_layer_mut();
+    if l.is_adjustment() {
+        return;
+    }
     let mut out = RgbaImage::new(w, h);
     imageops::replace(&mut out, l.pixels.as_ref(), dx, dy);
     l.pixels = Arc::new(out);

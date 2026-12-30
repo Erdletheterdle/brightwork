@@ -61,6 +61,31 @@ impl App {
                             t.refresh();
                         }
                     }
+                    "adjlayer" => {
+                        use brightwork_core::adjust::*;
+                        let a = match v {
+                            "curves" => Adjustment::Curves(Curves { points: vec![(0.0, 0.0), (0.3, 0.2), (0.7, 0.85), (1.0, 1.0)], ..Default::default() }),
+                            "bw" => Adjustment::BlackWhite(Default::default()),
+                            _ => Adjustment::HueSaturation(HueSaturation { hue: 120.0, saturation: 20.0, ..Default::default() }),
+                        };
+                        self.add_adjustment_layer(a);
+                    }
+                    "masksel" => {
+                        // limit the active layer to an ellipse by painting its mask black outside
+                        if let Some(t) = self.tab_mut() {
+                            let (w, h) = (t.doc.width, t.doc.height);
+                            let m = brightwork_core::selection::ellipse(w, h, w as f32 * 0.25, h as f32 * 0.25, w as f32 * 0.75, h as f32 * 0.75);
+                            t.doc.active_layer_mut().mask = Some(std::sync::Arc::new(m));
+                            t.refresh();
+                        }
+                    }
+                    "ok" => {
+                        if let Some(crate::dialogs::Dialog::AdjustLayer { before, label, .. }) = self.dialog.take() {
+                            if let Some(t) = self.tab_mut() {
+                                t.commit(label, before);
+                            }
+                        }
+                    }
                     "layer" => self.edit("New layer", |d| {
                         d.new_empty_layer();
                         Ok(true)
@@ -95,6 +120,10 @@ impl App {
         }
         if shot.applied && idle && shot.frames > 20 && !shot.requested {
             shot.requested = true;
+            // screenshot runs are throwaway: don't stop at "Save changes?" on the way out
+            for t in &mut self.tabs {
+                t.history.mark_saved();
+            }
             let path = shot.path.clone();
             let c2 = ctx.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {

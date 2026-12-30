@@ -11,6 +11,7 @@ mod panels;
 mod recovery;
 mod selftest;
 mod shot;
+mod strokes;
 mod tools;
 
 use std::process::ExitCode;

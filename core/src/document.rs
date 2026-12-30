@@ -1,6 +1,7 @@
 //! The document: a canvas size, a stack of layers (bottom first) and an optional selection.
 //! Pixel buffers sit behind `Arc`, so snapshots for undo only copy what an edit actually touches.
 
+use crate::adjust::Adjustment;
 use crate::blend::{composite_pixel, BlendMode};
 use image::{GrayImage, Rgba, RgbaImage};
 use rayon::prelude::*;
@@ -81,6 +82,11 @@ pub fn paste_image(img: &mut RgbaImage, patch: &RgbaImage, x: u32, y: u32) {
     }
 }
 
+/// Can this adjustment be an adjustment layer? (It must work pixel by pixel, since layers are composited a row at a time.)
+pub fn can_be_layer(a: &Adjustment) -> bool {
+    !matches!(a, Adjustment::ShadowsHighlights(_))
+}
+
 static NEXT_LAYER_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug)]
@@ -96,6 +102,11 @@ pub struct Layer {
     pub blend: BlendMode,
     pub visible: bool,
     pub locked: bool,
+    /// An adjustment layer changes the colours of everything below it instead of holding pixels
+    /// (its `pixels` is then a 1×1 placeholder). Only per-pixel adjustments are allowed.
+    pub adjustment: Option<Adjustment>,
+    /// Clipping mask: only shows where the nearest unclipped layer below has pixels.
+    pub clip: bool,
 }
 
 impl Layer {
@@ -110,7 +121,20 @@ impl Layer {
             blend: BlendMode::Normal,
             visible: true,
             locked: false,
+            adjustment: None,
+            clip: false,
         }
+    }
+
+    /// An adjustment layer (`adj` must be per-pixel).
+    pub fn adjustment(name: impl Into<String>, adj: Adjustment) -> Self {
+        let mut l = Layer::new(name, RgbaImage::new(1, 1));
+        l.adjustment = Some(adj);
+        l
+    }
+
+    pub fn is_adjustment(&self) -> bool {
+        self.adjustment.is_some()
     }
 
     pub fn filled(name: impl Into<String>, w: u32, h: u32, color: [u8; 4]) -> Self {
@@ -217,35 +241,83 @@ impl Document {
     }
 
     /// Re-composite one rectangle of the canvas into `out` (canvas-sized).
+    ///
+    /// Layers are applied bottom to top, a row at a time. Adjustment layers recolour what has been
+    /// composited so far; clipped layers are limited to the coverage of their base layer.
     pub fn composite_into(&self, out: &mut RgbaImage, rect: Rect) {
         let rect = rect.intersect(&self.bounds());
         if rect.is_empty() {
             return;
         }
         let w = self.width as usize;
-        let layers: Vec<&Layer> = self.layers.iter().filter(|l| l.visible && l.opacity > 0.0).collect();
+        let (x0, rw) = (rect.x as usize, rect.w as usize);
+        // a clipped layer's base is the nearest unclipped layer below it; if the base is hidden, the clipped layers are too
+        let mut base_visible = true;
+        let mut layers: Vec<(&Layer, bool)> = vec![];
+        for l in &self.layers {
+            if !l.clip {
+                base_visible = l.visible && l.opacity > 0.0;
+            }
+            if l.visible && l.opacity > 0.0 && (!l.clip || base_visible) {
+                layers.push((l, l.clip));
+            }
+        }
         out.as_mut()
             .par_chunks_mut(w * 4)
             .enumerate()
             .skip(rect.y as usize)
             .take(rect.h as usize)
             .for_each(|(y, row)| {
-                for x in rect.x as usize..rect.right() as usize {
-                    let mut px = [0u8; 4];
-                    for layer in &layers {
-                        let i = (y * w + x) * 4;
-                        let src = &layer.pixels.as_raw()[i..i + 4];
-                        if src[3] == 0 {
+                let mut acc = vec![0u8; rw * 4];
+                // coverage of the current clipping base at each pixel (0..1)
+                let mut base = vec![1.0f32; rw];
+                let mut seg = RgbaImage::new(rw as u32, 1);
+                for (layer, clipped) in &layers {
+                    let mask = layer.mask.as_ref().filter(|_| layer.mask_enabled).map(|m| &m.as_raw()[y * w..(y + 1) * w]);
+                    let weight = |x: usize, base: &[f32]| {
+                        let mut o = layer.opacity;
+                        if let Some(m) = mask {
+                            o *= m[x0 + x] as f32 / 255.0;
+                        }
+                        if *clipped {
+                            o *= base[x];
+                        }
+                        o
+                    };
+                    if let Some(adj) = &layer.adjustment {
+                        seg.as_mut().copy_from_slice(&acc);
+                        adj.apply(&mut seg, None);
+                        let adjusted = seg.as_raw();
+                        for x in 0..rw {
+                            let o = weight(x, &base);
+                            let b = [acc[x * 4], acc[x * 4 + 1], acc[x * 4 + 2], acc[x * 4 + 3]];
+                            if o <= 0.0 || b[3] == 0 {
+                                continue;
+                            }
+                            let s = [adjusted[x * 4], adjusted[x * 4 + 1], adjusted[x * 4 + 2], b[3]];
+                            acc[x * 4..x * 4 + 4].copy_from_slice(&composite_pixel(b, s, o, layer.blend));
+                        }
+                        if !*clipped {
+                            base.iter_mut().for_each(|v| *v = 1.0);
+                        }
+                        continue;
+                    }
+                    let px = &layer.pixels.as_raw()[(y * w + x0) * 4..(y * w + x0 + rw) * 4];
+                    for x in 0..rw {
+                        let src = &px[x * 4..x * 4 + 4];
+                        let o = weight(x, &base);
+                        if !*clipped {
+                            // this layer becomes the base for clipped layers above it
+                            base[x] = src[3] as f32 / 255.0 * o.min(1.0);
+                        }
+                        if src[3] == 0 || o <= 0.0 {
                             continue;
                         }
-                        let mut opacity = layer.opacity;
-                        if let (Some(mask), true) = (&layer.mask, layer.mask_enabled) {
-                            opacity *= mask.as_raw()[y * w + x] as f32 / 255.0;
-                        }
-                        px = composite_pixel(px, [src[0], src[1], src[2], src[3]], opacity, layer.blend);
+                        let b = [acc[x * 4], acc[x * 4 + 1], acc[x * 4 + 2], acc[x * 4 + 3]];
+                        acc[x * 4..x * 4 + 4].copy_from_slice(&composite_pixel(b, [src[0], src[1], src[2], src[3]], o, layer.blend));
                     }
-                    row[x * 4..x * 4 + 4].copy_from_slice(&px);
                 }
+                row[x0 * 4..(x0 + rw) * 4].copy_from_slice(&acc);
             });
     }
 
@@ -294,8 +366,30 @@ impl Document {
             return false;
         }
         let top = self.layers[i].clone();
+        if self.layers[i - 1].is_adjustment() {
+            return false;
+        }
         let below = &mut self.layers[i - 1];
-        if top.visible {
+        if let (Some(adj), true) = (&top.adjustment, top.visible) {
+            // bake the adjustment into the layer below
+            let before = below.pixels.clone();
+            let dst = below.pixels_mut();
+            adj.apply(dst, None);
+            let mask = top.mask.clone().filter(|_| top.mask_enabled);
+            let w = dst.width() as usize;
+            dst.as_mut().par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+                for x in 0..w {
+                    let mut o = top.opacity;
+                    if let Some(m) = &mask {
+                        o *= m.as_raw()[y * w + x] as f32 / 255.0;
+                    }
+                    let i = (y * w + x) * 4;
+                    let b = &before.as_raw()[i..i + 4];
+                    let s = [row[x * 4], row[x * 4 + 1], row[x * 4 + 2], b[3]];
+                    row[x * 4..x * 4 + 4].copy_from_slice(&composite_pixel([b[0], b[1], b[2], b[3]], s, o, top.blend));
+                }
+            });
+        } else if top.visible {
             let mask = top.mask.clone().filter(|_| top.mask_enabled);
             let dst = below.pixels_mut();
             let w = dst.width() as usize;
@@ -314,6 +408,7 @@ impl Document {
         }
         self.layers.remove(i);
         self.active = i - 1;
+        // layers that were clipped to the merged layer now clip to the one it merged into
         true
     }
 
@@ -338,6 +433,53 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjustment_layer_recolours_what_is_below_only() {
+        let mut d = Document::new(4, 1, [100, 100, 100, 255]).unwrap();
+        d.add_layer(Layer::adjustment("Invert", Adjustment::Invert));
+        let mut top = RgbaImage::new(4, 1);
+        top.put_pixel(3, 0, Rgba([10, 10, 10, 255]));
+        d.add_layer(Layer::new("above", top));
+        let c = d.composite();
+        assert_eq!(c.get_pixel(0, 0).0, [155, 155, 155, 255]);
+        assert_eq!(c.get_pixel(3, 0).0, [10, 10, 10, 255], "layers above an adjustment are not changed by it");
+        d.layers[1].opacity = 0.5;
+        let p = d.composite().get_pixel(0, 0).0;
+        assert!((p[0] as i32 - 128).abs() <= 1);
+    }
+
+    #[test]
+    fn clipped_layer_only_shows_over_its_base() {
+        let mut d = Document::new(4, 1, [0, 0, 0, 255]).unwrap();
+        let mut base = RgbaImage::new(4, 1);
+        base.put_pixel(1, 0, Rgba([0, 0, 255, 255]));
+        d.add_layer(Layer::new("base", base));
+        d.add_layer(Layer::filled("red", 4, 1, [255, 0, 0, 255]));
+        d.layers[2].clip = true;
+        let c = d.composite();
+        assert_eq!(c.get_pixel(0, 0).0, [0, 0, 0, 255]);
+        assert_eq!(c.get_pixel(1, 0).0, [255, 0, 0, 255]);
+        // a clipped adjustment only changes the base's pixels
+        d.layers[2] = Layer::adjustment("Invert", Adjustment::Invert);
+        d.layers[2].clip = true;
+        let c = d.composite();
+        assert_eq!(c.get_pixel(0, 0).0, [0, 0, 0, 255]);
+        assert_eq!(c.get_pixel(1, 0).0, [255, 255, 0, 255]);
+        // hiding the base hides what is clipped to it
+        d.layers[1].visible = false;
+        assert_eq!(d.composite().get_pixel(1, 0).0, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn merging_an_adjustment_down_bakes_it_in() {
+        let mut d = Document::new(2, 1, [100, 100, 100, 255]).unwrap();
+        d.add_layer(Layer::adjustment("Invert", Adjustment::Invert));
+        let before = d.composite();
+        assert!(d.merge_down());
+        assert_eq!(d.layers.len(), 1);
+        assert_eq!(d.composite(), before);
+    }
 
     #[test]
     fn rect_ops() {

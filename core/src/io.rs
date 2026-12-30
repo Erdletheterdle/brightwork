@@ -174,6 +174,11 @@ struct ProjectLayer {
     locked: bool,
     has_mask: bool,
     mask_enabled: bool,
+    /// Added in Brightwork 0.2; older projects don't have these fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adjustment: Option<crate::adjust::Adjustment>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    clip: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -217,16 +222,18 @@ pub fn save_project(doc: &Document, path: &Path) -> Result<(), IoError> {
                 locked: l.locked,
                 has_mask: l.mask.is_some(),
                 mask_enabled: l.mask_enabled,
+                adjustment: l.adjustment.clone(),
+                clip: l.clip,
             })
             .collect(),
         has_selection: doc.selection.is_some(),
     };
     // Encode layers in parallel before touching the disk.
     use rayon::prelude::*;
-    let layers: Vec<(Vec<u8>, Option<Vec<u8>>)> = doc
+    let layers: Vec<(Option<Vec<u8>>, Option<Vec<u8>>)> = doc
         .layers
         .par_iter()
-        .map(|l| Ok((png_bytes(&l.pixels)?, l.mask.as_ref().map(|m| gray_png_bytes(m)).transpose()?)))
+        .map(|l| Ok((if l.is_adjustment() { None } else { Some(png_bytes(&l.pixels)?) }, l.mask.as_ref().map(|m| gray_png_bytes(m)).transpose()?)))
         .collect::<Result<_, IoError>>()?;
     let selection = doc.selection.as_ref().map(|s| gray_png_bytes(s)).transpose()?;
     write_atomically(path, |w| {
@@ -237,8 +244,10 @@ pub fn save_project(doc: &Document, path: &Path) -> Result<(), IoError> {
         zip.start_file("document.json", deflated).map_err(z)?;
         zip.write_all(serde_json::to_string_pretty(&meta).unwrap().as_bytes()).map_err(|e| err("Couldn't write the project", e))?;
         for (i, (px, mask)) in layers.iter().enumerate() {
-            zip.start_file(format!("layers/{i}.png"), stored.large_file(true)).map_err(z)?;
-            zip.write_all(px).map_err(|e| err("Couldn't write the project", e))?;
+            if let Some(px) = px {
+                zip.start_file(format!("layers/{i}.png"), stored.large_file(true)).map_err(z)?;
+                zip.write_all(px).map_err(|e| err("Couldn't write the project", e))?;
+            }
             if let Some(m) = mask {
                 zip.start_file(format!("masks/{i}.png"), stored).map_err(z)?;
                 zip.write_all(m).map_err(|e| err("Couldn't write the project", e))?;
@@ -279,9 +288,20 @@ pub fn open_project(path: &Path) -> Result<Document, IoError> {
     };
     let mut layers = vec![];
     for (i, pl) in meta.layers.iter().enumerate() {
-        let px = decode_bytes(&read_entry(&mut zip, &format!("layers/{i}.png"))?)?;
-        size_ok(px.width(), px.height(), &format!("layer {}", i + 1))?;
-        let mut layer = Layer::new(pl.name.clone(), px);
+        let mut layer = match &pl.adjustment {
+            Some(adj) => {
+                if !crate::document::can_be_layer(adj) {
+                    return Err(IoError(format!("Layer {} is an adjustment this version can't use as a layer.", i + 1)));
+                }
+                Layer::adjustment(pl.name.clone(), adj.clone())
+            }
+            None => {
+                let px = decode_bytes(&read_entry(&mut zip, &format!("layers/{i}.png"))?)?;
+                size_ok(px.width(), px.height(), &format!("layer {}", i + 1))?;
+                Layer::new(pl.name.clone(), px)
+            }
+        };
+        layer.clip = pl.clip;
         layer.opacity = pl.opacity.clamp(0.0, 1.0);
         layer.blend = pl.blend;
         layer.visible = pl.visible;
@@ -314,6 +334,30 @@ mod tests {
         let d = std::env::temp_dir().join(format!("bw-io-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d.join(name)
+    }
+
+    #[test]
+    fn opens_projects_saved_by_version_0_1() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let doc = open(&dir.join("v1.bwork")).unwrap();
+        assert_eq!((doc.width, doc.height, doc.layers.len()), (8, 6, 2));
+        assert!(doc.layers.iter().all(|l| !l.is_adjustment() && !l.clip));
+        let expected = image::open(dir.join("v1-composite.png")).unwrap().into_rgba8();
+        assert_eq!(doc.composite(), expected);
+    }
+
+    #[test]
+    fn adjustment_and_clipped_layers_round_trip() {
+        let mut doc = Document::new(6, 4, [100, 100, 100, 255]).unwrap();
+        doc.add_layer(Layer::adjustment("Invert", crate::adjust::Adjustment::Invert));
+        doc.layers[1].clip = true;
+        let p = tmp("adj.bwork");
+        save_project(&doc, &p).unwrap();
+        let back = open(&p).unwrap();
+        assert_eq!(back.layers[1].adjustment, Some(crate::adjust::Adjustment::Invert));
+        assert!(back.layers[1].clip);
+        assert_eq!(back.composite(), doc.composite());
+        assert_eq!(back.composite().get_pixel(0, 0).0, [155, 155, 155, 255]);
     }
 
     #[test]

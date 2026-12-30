@@ -6,6 +6,7 @@
 use crate::app::{App, Tab};
 use crate::tools::Tool;
 use brightwork_core::document::crop_image;
+use crate::strokes::{ActiveStroke, Painter};
 use brightwork_core::paint::{self, Brush, BrushMode, Stroke};
 use brightwork_core::{selection, transform, Rect};
 use eframe::egui::{self, pos2, vec2, Color32, Pos2, Sense, Stroke as Line, Vec2};
@@ -76,7 +77,7 @@ pub enum Interaction {
     Pan,
     /// Fingers on the screen in a multi-touch gesture; tool input is ignored until they all lift.
     Gesture { started: f64, max_touches: usize, moved: f32 },
-    Stroke { stroke: Box<Stroke>, layer_id: u64, label: &'static str },
+    Stroke(Box<crate::strokes::ActiveStroke>),
     Selecting { start: Vec2, now: Vec2, points: Vec<(f32, f32)> },
     Crop { rect: [f32; 4], drag: Option<(CropHandle, Vec2, [f32; 4])> },
     Moving { start: Vec2, original: Arc<RgbaImage>, offset: (i64, i64), shown: (i64, i64) },
@@ -240,7 +241,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if let Some(hover) = response.hover_pos() {
         draw_cursor(app, &painter, hover, &ctx);
     }
-    if matches!(app.tab().map(|t| &t.interaction), Some(Interaction::Stroke { .. } | Interaction::Moving { .. } | Interaction::Selecting { .. })) {
+    if matches!(app.tab().map(|t| &t.interaction), Some(Interaction::Stroke(_) | Interaction::Moving { .. } | Interaction::Selecting { .. })) {
         ctx.request_repaint();
     }
 }
@@ -248,14 +249,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 /// Abandon what's in progress (a second finger landed mid-stroke, a tool switch, Escape).
 pub fn cancel_interaction(tab: &mut Tab) {
     match std::mem::replace(&mut tab.interaction, Interaction::None) {
-        Interaction::Stroke { stroke, layer_id, .. } => {
-            if !stroke.dirty.is_empty() {
-                if let Some(l) = tab.doc.layers.iter_mut().find(|l| l.id == layer_id) {
-                    brightwork_core::document::paste_image(l.pixels_mut(), &stroke.before_patch(), stroke.dirty.x, stroke.dirty.y);
-                }
-                tab.display.invalidate(stroke.dirty);
-            }
-        }
+        Interaction::Stroke(s) => s.cancel(tab),
         Interaction::Moving { original, .. } => {
             tab.doc.active_layer_mut().pixels = original;
             tab.display.invalidate_all();
@@ -286,8 +280,8 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
 
     match tool {
         Tool::Brush | Tool::Eraser | Tool::Clone => {
-            if response.drag_started() || (response.clicked() && !matches!(app.tabs[idx].interaction, Interaction::Stroke { .. })) {
-                if app.layer_locked() {
+            if response.drag_started() || (response.clicked() && !matches!(app.tabs[idx].interaction, Interaction::Stroke(_))) {
+                if app.lock_only() || (!app.paints_mask() && app.no_pixels()) {
                     return;
                 }
                 let mut brush: Brush = match tool {
@@ -316,29 +310,42 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
                     let off = *app.settings.clone_offset.get_or_insert(((src.0 - p.x).round() as i32, (src.1 - p.y).round() as i32));
                     brush.mode = BrushMode::Clone { dx: off.0, dy: off.1 };
                 }
-                let tab = &mut app.tabs[idx];
-                let layer = tab.doc.active_layer();
-                let (layer_id, pixels) = (layer.id, layer.pixels.clone());
-                let mut stroke = Stroke::begin(brush, &pixels, tab.doc.selection.clone());
-                drop(pixels);
-                let label = match tool {
-                    Tool::Brush => "Brush",
-                    Tool::Eraser => "Eraser",
+                let on_mask = app.paints_mask();
+                if on_mask {
+                    // on a mask: the brush paints grey (white shows, black hides); the eraser restores (white)
+                    let g = |c: [u8; 4]| {
+                        let v = brightwork_core::color::luma(c[0], c[1], c[2]).round().clamp(0.0, 255.0) as u8;
+                        [v, v, v, 255]
+                    };
+                    brush.color = if tool == Tool::Eraser { [255, 255, 255, 255] } else { g(brush.color) };
+                    if tool == Tool::Eraser {
+                        brush.mode = BrushMode::Paint;
+                    }
+                }
+                let label = match (tool, on_mask) {
+                    (_, true) => "Paint mask",
+                    (Tool::Brush, _) => "Brush",
+                    (Tool::Eraser, _) => "Eraser",
                     _ => "Clone stamp",
                 };
+                let tab = &mut app.tabs[idx];
+                let selection = tab.doc.selection.clone();
+                let Some(mut stroke) = ActiveStroke::begin(tab, on_mask, label, |px| Painter::Paint(Stroke::begin(brush, px, selection))) else { return };
                 // start where the finger or pen went down, not where the drag was first noticed
                 let start = ctx.input(|i| i.pointer.press_origin()).map_or(p, |o| tab.view.to_canvas(o));
-                let r = stroke.to(tab.doc.active_layer_mut().pixels_mut(), start.x, start.y, pressure);
-                tab.display.invalidate(r);
-                tab.interaction = Interaction::Stroke { stroke: Box::new(stroke), layer_id, label };
+                stroke.to(tab, start.x, start.y, pressure);
+                tab.interaction = Interaction::Stroke(Box::new(stroke));
             }
             let tab = &mut app.tabs[idx];
-            if let Interaction::Stroke { stroke, .. } = &mut tab.interaction {
-                let layer = tab.doc.active_layer_mut().pixels_mut();
-                for m in moves.iter().chain(std::iter::once(&p)) {
-                    let r = stroke.to(layer, m.x, m.y, pressure);
-                    tab.display.invalidate(r);
+            // the stroke needs the tab mutably too, so take it out while drawing
+            match std::mem::replace(&mut tab.interaction, Interaction::None) {
+                Interaction::Stroke(mut s) => {
+                    for m in moves.iter().chain(std::iter::once(&p)) {
+                        s.to(tab, m.x, m.y, pressure);
+                    }
+                    tab.interaction = Interaction::Stroke(s);
                 }
+                other => tab.interaction = other,
             }
             if !response.dragged() && !response.drag_started() {
                 finish_stroke(tab);
@@ -499,15 +506,8 @@ fn in_canvas(tab: &Tab, p: Vec2) -> bool {
 }
 
 fn finish_stroke(tab: &mut Tab) {
-    if let Interaction::Stroke { stroke, layer_id, label } = std::mem::replace(&mut tab.interaction, Interaction::None) {
-        if stroke.dirty.is_empty() {
-            return;
-        }
-        let before = stroke.before_patch();
-        let after = tab.doc.layers.iter().find(|l| l.id == layer_id).map(|l| crop_image(&l.pixels, stroke.dirty));
-        if let Some(after) = after {
-            tab.history.record_pixels(label, layer_id, stroke.dirty, before, after);
-        }
+    if let Interaction::Stroke(s) = std::mem::replace(&mut tab.interaction, Interaction::None) {
+        s.finish(tab);
     }
 }
 
