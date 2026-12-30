@@ -116,7 +116,8 @@ fn touch_info(ctx: &egui::Context) -> TouchInfo {
     ctx.input(|i| {
         for e in &i.events {
             if let egui::Event::Touch { force, phase, .. } = e {
-                if let Some(f) = force.filter(|f| *f > 0.0) {
+                // Android reports a pressure for plain fingers too, so it can't tell a pen apart: ignore it there
+                if let Some(f) = force.filter(|f| *f > 0.0 && !cfg!(target_os = "android")) {
                     t.pressure = Some(f);
                     if *phase == egui::TouchPhase::Start {
                         t.pen_started = true;

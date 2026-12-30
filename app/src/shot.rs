@@ -13,12 +13,13 @@ pub struct Shot {
     frames: u32,
     applied: bool,
     requested: bool,
+    applied_at: f64,
 }
 
 pub fn from_env() -> Option<Shot> {
     let path = std::env::var("BRIGHTWORK_SHOT").ok()?;
     let script = std::env::var("BRIGHTWORK_SCRIPT").unwrap_or_default().split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-    Some(Shot { path, script, frames: 0, applied: false, requested: false })
+    Some(Shot { path, script, frames: 0, applied: false, requested: false, applied_at: 0.0 })
 }
 
 impl App {
@@ -30,6 +31,7 @@ impl App {
         if !shot.applied && idle && shot.frames > 5 {
             shot.applied = true;
             shot.frames = 0;
+            shot.applied_at = ctx.input(|i| i.time);
             for cmd in shot.script.clone() {
                 let (k, v) = cmd.split_once('=').unwrap_or((cmd.as_str(), ""));
                 match k {
@@ -93,6 +95,7 @@ impl App {
                     "apply" => self.apply_free_transform(),
                     "caf" => self.content_aware_fill(ctx),
                     "sheet" => self.sheet = true,
+                    "menu" => self.menu_sheet = true,
                     "star" => {
                         use brightwork_core::shapes::{draw, ShapeKind, ShapeStyle};
                         self.edit("Shape", |d| {
@@ -173,7 +176,8 @@ impl App {
                 }
             }
         }
-        if shot.applied && idle && shot.frames > 20 && !shot.requested {
+        // wait for windows to finish fading in / sizing
+        if shot.applied && idle && shot.frames > 20 && ctx.input(|i| i.time) - shot.applied_at > 0.8 && !shot.requested {
             shot.requested = true;
             // screenshot runs are throwaway: don't stop at "Save changes?" on the way out
             for t in &mut self.tabs {

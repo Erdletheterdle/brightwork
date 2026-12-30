@@ -13,14 +13,18 @@ use eframe::egui::{self, vec2, Color32, RichText, Sense};
 use std::sync::Arc;
 
 /// Bigger targets and text in touch mode; compact on a desktop with a mouse.
-pub fn apply_style(ctx: &egui::Context, touch: bool) {
+pub fn apply_style(ctx: &egui::Context, touch: bool, compact: bool) {
     ctx.all_styles_mut(|style| {
         let s = &mut style.spacing;
         if touch {
             s.interact_size = vec2(48.0, 44.0);
             s.button_padding = vec2(14.0, 10.0);
             s.item_spacing = vec2(10.0, 10.0);
-            s.slider_width = 220.0;
+            s.slider_width = if compact { 150.0 } else { 220.0 };
+            if compact {
+                s.interact_size = vec2(48.0, 48.0);
+                s.button_padding = vec2(14.0, 12.0);
+            }
             s.combo_height = 400.0;
             s.icon_width = 26.0;
             s.icon_width_inner = 14.0;
@@ -35,7 +39,7 @@ pub fn apply_style(ctx: &egui::Context, touch: bool) {
             s.icon_width_inner = 8.0;
             s.scroll.bar_width = 10.0;
         }
-        let scale = if touch { 1.2 } else { 1.0 };
+        let scale = if compact { 1.32 } else if touch { 1.2 } else { 1.0 };
         use egui::{FontFamily, FontId, TextStyle};
         style.text_styles = [
             (TextStyle::Small, FontId::new(10.0 * scale, FontFamily::Proportional)),
@@ -60,6 +64,59 @@ fn icon_button(ui: &mut egui::Ui, action: Action, enabled: bool, tip: &str, touc
     resp.on_hover_text(tip).clicked() && enabled
 }
 
+thread_local! {
+    /// True while the phone menu panel is drawn: submenus become sections that expand in place.
+    static SHEET_MENUS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Where this frame's section headers are (a tap on one opens it; a tap elsewhere runs an item and closes the panel).
+    static SHEET_HEADERS: std::cell::RefCell<Vec<egui::Rect>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A submenu: a pop-out on desktop, a section that expands in place in the phone menu panel.
+pub fn submenu<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) {
+    if SHEET_MENUS.get() {
+        let r = egui::CollapsingHeader::new(RichText::new(label).strong().size(19.0)).id_salt(("sheet-menu", label)).show(ui, |ui| {
+            ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| add(ui));
+        });
+        SHEET_HEADERS.with_borrow_mut(|h| h.push(r.header_response.rect));
+    } else {
+        ui.menu_button(label, add);
+    }
+}
+
+/// Phone: the menu panel the ☰ button opens, full width under the top bar.
+pub fn menu_sheet(app: &mut App, ctx: &egui::Context) {
+    if !app.menu_sheet {
+        return;
+    }
+    let screen = ctx.content_rect();
+    let top = app.top_bar_bottom;
+    SHEET_MENUS.set(true);
+    SHEET_HEADERS.with_borrow_mut(|h| h.clear());
+    let resp = egui::Window::new("menu-sheet")
+        .title_bar(false)
+        .resizable(false)
+        .collapsible(false)
+        .anchor(egui::Align2::LEFT_TOP, vec2(0.0, top))
+        .frame(egui::Frame::window(&ctx.global_style()).fill(Color32::from_gray(32)).corner_radius(0))
+        .fixed_size(vec2(screen.width() - 14.0, (screen.height() - top) * 0.8))
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().button_padding = vec2(16.0, 13.0);
+                ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| menus(app, ui));
+            });
+        });
+    SHEET_MENUS.set(false);
+    // close on a tap that isn't on a section header (that ran an item), or a tap outside below the top bar
+    let rect = resp.map(|r| r.response.rect);
+    let tap = ctx.input(|i| if i.pointer.any_click() { i.pointer.interact_pos() } else { None });
+    if let (Some(pos), Some(rect)) = (tap, rect) {
+        let on_header = SHEET_HEADERS.with_borrow(|h| h.iter().any(|r| r.contains(pos)));
+        if (rect.contains(pos) && !on_header) || (!rect.contains(pos) && pos.y > top) {
+            app.menu_sheet = false;
+        }
+    }
+}
+
 pub fn menu_bar(app: &mut App, ui: &mut egui::Ui) {
     if app.compact {
         return; // phones get the menus under the ☰ button in the top bar
@@ -73,7 +130,7 @@ pub fn menu_bar(app: &mut App, ui: &mut egui::Ui) {
 pub fn menus(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
             let has = !app.tabs.is_empty();
-            ui.menu_button("File", |ui| {
+            submenu(ui, "File", |ui| {
                 if ui.button("New…").clicked() {
                     app.dialog = Some(Dialog::new_image(app.tab().map(|t| (t.doc.width, t.doc.height))));
                 }
@@ -81,7 +138,7 @@ pub fn menus(app: &mut App, ui: &mut egui::Ui) {
                     app.open_dialog(&ctx);
                 }
                 ui.add_enabled_ui(!app.recent.is_empty(), |ui| {
-                    ui.menu_button("Open recent", |ui| {
+                    submenu(ui, "Open recent", |ui| {
                         for p in app.recent.clone() {
                             if ui.button(p.display().to_string()).clicked() {
                                 app.open_path(&ctx, p);
@@ -113,7 +170,7 @@ pub fn menus(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
             ui.add_enabled_ui(has, |ui| {
-                ui.menu_button("Edit", |ui| {
+                submenu(ui, "Edit", |ui| {
                     let (u, r) = app.tab().map_or((None, None), |t| (t.history.undo_label().map(str::to_string), t.history.redo_label().map(str::to_string)));
                     if ui.add_enabled(u.is_some(), egui::Button::new(format!("Undo {}", u.unwrap_or_default()))).clicked() {
                         app.undo();
@@ -155,7 +212,7 @@ pub fn menus(app: &mut App, ui: &mut egui::Ui) {
                         app.delete_selection();
                     }
                 });
-                ui.menu_button("Select", |ui| {
+                submenu(ui, "Select", |ui| {
                     if ui.button("All").clicked() {
                         app.select_all();
                     }
@@ -184,7 +241,7 @@ pub fn menus(app: &mut App, ui: &mut egui::Ui) {
                         app.dialog = Some(Dialog::Grow(5));
                     }
                 });
-                ui.menu_button("Image", |ui| {
+                submenu(ui, "Image", |ui| {
                     if ui.button("Resize…").clicked() {
                         if let Some(t) = app.tab() {
                             app.dialog = Some(Dialog::resize(t.doc.width, t.doc.height));
@@ -227,19 +284,19 @@ pub fn menus(app: &mut App, ui: &mut egui::Ui) {
                         });
                     }
                 });
-                ui.menu_button("Layer", |ui| layer_menu(app, ui));
-                ui.menu_button("Adjustments", |ui| {
+                submenu(ui, "Layer", |ui| layer_menu(app, ui));
+                submenu(ui, "Adjustments", |ui| {
                     if let Some(e) = dialogs::adjustment_menu(ui) {
                         app.open_effect(&ctx, e);
                     }
                 });
-                ui.menu_button("Filters", |ui| {
+                submenu(ui, "Filters", |ui| {
                     if let Some(e) = dialogs::filter_menu(ui) {
                         app.open_effect(&ctx, e);
                     }
                 });
             });
-            ui.menu_button("View", |ui| {
+            submenu(ui, "View", |ui| {
                 if let Some(t) = app.tab_mut() {
                     if ui.button("Zoom in").clicked() {
                         t.view.step_zoom(true, None);
@@ -262,7 +319,7 @@ pub fn menus(app: &mut App, ui: &mut egui::Ui) {
                 ui.checkbox(&mut app.settings.fingers_pan, "Fingers pan and zoom, pen draws");
                 ui.checkbox(&mut app.show_right_panel, "Show side panel");
             });
-            ui.menu_button("Help", |ui| {
+            submenu(ui, "Help", |ui| {
                 if ui.button("Touch and keyboard shortcuts").clicked() {
                     app.dialog = Some(Dialog::Help);
                 }
@@ -296,7 +353,7 @@ fn layer_menu(app: &mut App, ui: &mut egui::Ui) {
             app.edit(label, |d| Ok(f(d)));
         }
     }
-    ui.menu_button("New adjustment layer", |ui| {
+    submenu(ui, "New adjustment layer", |ui| {
         if let Some(a) = crate::dialogs::adjustment_layer_menu(ui) {
             app.add_adjustment_layer(a);
         }
@@ -668,14 +725,19 @@ pub fn tool_bar(app: &mut App, ui: &mut egui::Ui) {
 /// Phone layout, top: ☰ menu, open, undo/redo, the picture's name, fit and export.
 pub fn compact_top_bar(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
-    egui::Panel::top("options").show(ui, |ui| {
+    let r = egui::Panel::top("options").show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            ui.menu_button(RichText::new("☰").size(28.0), |ui| {
-                ui.set_min_width(230.0);
-                menus(app, ui);
-            });
+            let (rect, resp) = ui.allocate_exact_size(vec2(52.0, 48.0), Sense::click());
+            if app.menu_sheet {
+                ui.painter().rect_filled(rect, 8.0, ui.visuals().selection.bg_fill);
+            }
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "☰", egui::FontId::proportional(30.0), ui.visuals().strong_text_color());
+            if resp.clicked() {
+                app.menu_sheet = !app.menu_sheet;
+            }
             if icon_button(ui, Action::Open, true, "Open", true) {
+                app.menu_sheet = false;
                 app.open_dialog(&ctx);
             }
             let (cu, cr) = app.tab().map_or((false, false), |t| (t.history.can_undo(), t.history.can_redo()));
@@ -687,21 +749,37 @@ pub fn compact_top_bar(app: &mut App, ui: &mut egui::Ui) {
             }
             let has = !app.tabs.is_empty();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if has && ui.add(egui::Button::new(RichText::new("Export").strong()).min_size(vec2(72.0, 44.0))).clicked() {
+                if has && ui.add(egui::Button::new(RichText::new("Export").strong()).min_size(vec2(76.0, 46.0))).clicked() {
+                    app.menu_sheet = false;
                     app.export_as(&ctx);
+                }
+                if has {
+                    // layers panel toggle: three stacked sheets
+                    let (rect, resp) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
+                    let on = app.sheet;
+                    if on {
+                        ui.painter().rect_filled(rect, 8.0, ui.visuals().selection.bg_fill);
+                    }
+                    let c = if on { ui.visuals().selection.stroke.color } else { ui.visuals().text_color() };
+                    for k in 0..3 {
+                        let y = rect.center().y + 8.0 - k as f32 * 8.0;
+                        let r = egui::Rect::from_center_size(egui::pos2(rect.center().x, y), vec2(26.0, 9.0));
+                        ui.painter().rect_filled(r, 2.0, if on { ui.visuals().selection.bg_fill } else { ui.visuals().panel_fill });
+                        ui.painter().rect_stroke(r, 2.0, egui::Stroke::new(1.8, c), egui::StrokeKind::Middle);
+                    }
+                    if resp.clicked() {
+                        app.sheet = !app.sheet;
+                    }
                 }
                 if let Some(t) = app.tab_mut() {
                     if icon_button(ui, Action::Fit, true, "Fit on screen", true) {
                         t.view.fit_pending = true;
                     }
                 }
-                if let Some(t) = app.tab() {
-                    let name = if t.dirty() { format!("{} •", t.title) } else { t.title.clone() };
-                    ui.add(egui::Label::new(RichText::new(name).weak()).truncate());
-                }
             });
         });
     });
+    app.top_bar_bottom = r.response.rect.bottom();
 }
 
 /// Phone layout: the current tool's settings in their own row above the tools.
@@ -715,16 +793,17 @@ pub fn compact_options(app: &mut App, ui: &mut egui::Ui) {
 
 /// Phone layout, bottom: every tool in two rows (no hidden scrolling), the colour, and the Layers button.
 pub fn tool_strip(app: &mut App, ui: &mut egui::Ui) {
-    const COLS: usize = 10;
+    const COLS: usize = 9;
     let gap = 3.0;
     let width = ui.ctx().content_rect().width() - 12.0;
-    let side = ((width - gap * (COLS as f32 - 1.0)) / COLS as f32).min(56.0).floor();
+    let side = ((width - gap * (COLS as f32 - 1.0)) / COLS as f32).min(60.0).floor();
+    let rows = (Tool::ALL.len() + 1).div_ceil(COLS);
     let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(6, 6));
-    egui::Panel::bottom("tools").resizable(false).frame(frame).exact_size(side * 2.0 + gap + 12.0).show(ui, |ui| {
+    egui::Panel::bottom("tools").resizable(false).frame(frame).exact_size(side * rows as f32 + gap * (rows as f32 - 1.0) + 12.0).show(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(gap, gap);
         egui::Grid::new(("toolstrip", side as i32)).spacing(vec2(gap, gap)).min_col_width(side).min_row_height(side).show(ui, |ui| {
             let n = Tool::ALL.len();
-            for i in 0..COLS * 2 {
+            for i in 0..COLS * rows {
                 if i < n {
                     let t = Tool::ALL[i];
                     let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
@@ -734,95 +813,22 @@ pub fn tool_strip(app: &mut App, ui: &mut egui::Ui) {
                         ui.painter().rect_filled(rect, 8.0, ui.visuals().selection.bg_fill);
                     }
                     let color = if selected { ui.visuals().selection.stroke.color } else { vis.fg_stroke.color };
-                    icons::paint_tool(ui.painter(), rect.shrink(side * 0.08), t, color);
+                    icons::paint_tool(ui.painter(), rect.shrink(side * 0.1), t, color);
                     if resp.clicked() && app.tool != t {
                         if let Some(tab) = app.tab_mut() {
                             canvas::cancel_interaction(tab);
                         }
                         app.tool = t;
                     }
-                } else if i == COLS * 2 - 2 {
+                } else if i == n {
                     ui.spacing_mut().interact_size = vec2(side - 6.0, side - 6.0);
                     ui.color_edit_button_srgba_unmultiplied(&mut app.primary);
-                } else if i == COLS * 2 - 1 {
-                    let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
-                    let on = app.sheet;
-                    if on {
-                        ui.painter().rect_filled(rect, 8.0, ui.visuals().selection.bg_fill);
-                    }
-                    let c = if on { ui.visuals().selection.stroke.color } else { ui.visuals().text_color() };
-                    // three stacked sheets: "layers"
-                    for k in 0..3 {
-                        let y = rect.center().y + side * 0.17 - k as f32 * side * 0.17;
-                        let r = egui::Rect::from_center_size(egui::pos2(rect.center().x, y), vec2(side * 0.55, side * 0.19));
-                        ui.painter().rect_filled(r, 2.0, if on { ui.visuals().selection.bg_fill } else { ui.visuals().panel_fill });
-                        ui.painter().rect_stroke(r, 2.0, egui::Stroke::new(1.6, c), egui::StrokeKind::Middle);
-                    }
-                    if resp.clicked() {
-                        app.sheet = !app.sheet;
-                    }
                 } else {
                     ui.allocate_exact_size(vec2(side, side), Sense::hover());
                 }
                 if i % COLS == COLS - 1 {
                     ui.end_row();
                 }
-            }
-        });
-    });
-}
-
-/// (old one-row strip, replaced by the two-row grid above)
-#[allow(dead_code)]
-fn tool_strip_row(app: &mut App, ui: &mut egui::Ui) {
-    let side = 48.0;
-    let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(6, 6));
-    egui::Panel::bottom("tools").resizable(false).frame(frame).exact_size(side + 12.0).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            // Layers toggle stays put on the right; tools scroll on the left
-            let right = side * 3.0 + 16.0;
-            egui::ScrollArea::horizontal()
-                .max_width(ui.available_width() - right)
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for t in Tool::ALL.iter() {
-                            let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
-                            let selected = app.tool == *t;
-                            let vis = ui.style().interact_selectable(&resp, selected);
-                            if selected {
-                                ui.painter().rect_filled(rect, 8.0, ui.visuals().selection.bg_fill);
-                            }
-                            let color = if selected { ui.visuals().selection.stroke.color } else { vis.fg_stroke.color };
-                            icons::paint_tool(ui.painter(), rect.shrink(4.0), *t, color);
-                            if resp.clicked() && app.tool != *t {
-                                if let Some(tab) = app.tab_mut() {
-                                    canvas::cancel_interaction(tab);
-                                }
-                                app.tool = *t;
-                            }
-                        }
-                    });
-                });
-            ui.separator();
-            ui.spacing_mut().interact_size = vec2(side * 0.8, side * 0.8);
-            ui.color_edit_button_srgba_unmultiplied(&mut app.primary);
-            let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
-            let on = app.sheet;
-            if on {
-                ui.painter().rect_filled(rect, 8.0, ui.visuals().selection.bg_fill);
-            }
-            let c = if on { ui.visuals().selection.stroke.color } else { ui.visuals().text_color() };
-            // three stacked sheets: "layers"
-            for i in 0..3 {
-                let y = rect.center().y + 8.0 - i as f32 * 8.0;
-                let r = egui::Rect::from_center_size(egui::pos2(rect.center().x, y), vec2(26.0, 9.0));
-                ui.painter().rect_filled(r, 2.0, if on { ui.visuals().selection.bg_fill } else { ui.visuals().panel_fill });
-                ui.painter().rect_stroke(r, 2.0, egui::Stroke::new(1.6, c), egui::StrokeKind::Middle);
-            }
-            if resp.clicked() {
-                app.sheet = !app.sheet;
             }
         });
     });

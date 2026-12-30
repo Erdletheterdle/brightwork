@@ -110,6 +110,12 @@ pub struct App {
     pub compact: bool,
     /// Compact layout: the layers/history sheet is open.
     pub sheet: bool,
+    /// Compact layout: the ☰ menu panel is open.
+    pub menu_sheet: bool,
+    /// Where the top bar ends (the menu panel opens just below it).
+    pub top_bar_bottom: f32,
+    /// The compact setting the style was last built for.
+    styled_compact: bool,
     touch_mode_auto: bool,
     pub export: ExportOptions,
     pub recent: Vec<PathBuf>,
@@ -144,6 +150,9 @@ impl App {
             touch_mode: stored("touch_mode").as_deref() == Some("1") || cfg!(target_os = "android"),
             compact: false,
             sheet: false,
+            menu_sheet: false,
+            top_bar_bottom: 60.0,
+            styled_compact: false,
             touch_mode_auto: stored("touch_mode_auto").as_deref() != Some("0"),
             export: ExportOptions::default(),
             recent: stored("recent").map(|s| s.lines().map(PathBuf::from).collect()).unwrap_or_default(),
@@ -159,8 +168,9 @@ impl App {
         if let Some(q) = stored("jpeg_quality").and_then(|s| s.parse().ok()) {
             app.export.jpeg_quality = q;
         }
-        app.settings.fingers_pan = stored("fingers_pan").as_deref() == Some("1");
-        crate::panels::apply_style(&cc.egui_ctx, app.touch_mode);
+        // on Android an earlier build mistook fingers for a pen and turned this on
+        app.settings.fingers_pan = stored("fingers_pan").as_deref() == Some("1") && !cfg!(target_os = "android");
+        crate::panels::apply_style(&cc.egui_ctx, app.touch_mode, false);
         for f in files {
             app.open_path(&cc.egui_ctx, f);
         }
@@ -850,7 +860,7 @@ impl App {
         }
         if self.touch_mode != on {
             self.touch_mode = on;
-            crate::panels::apply_style(ctx, on);
+            crate::panels::apply_style(ctx, on, self.compact);
         }
     }
 
@@ -861,7 +871,8 @@ impl App {
         ctx.input(|i| {
             for e in &i.events {
                 if let egui::Event::Touch { force, phase: egui::TouchPhase::Start, .. } = e {
-                    if force.is_some_and(|f| f > 0.0) {
+                    // (Android gives fingers a pressure too, so there it means nothing)
+                    if force.is_some_and(|f| f > 0.0) && !cfg!(target_os = "android") {
                         pen = true;
                     } else {
                         finger = true;
@@ -923,6 +934,15 @@ impl eframe::App for App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.title()));
 
         self.compact = ctx.content_rect().width() < 700.0;
+        if self.compact != self.styled_compact {
+            self.styled_compact = self.compact;
+            crate::panels::apply_style(&ctx, self.touch_mode || self.compact, self.compact);
+        }
+        crate::dialogs::COMPACT.store(self.compact, std::sync::atomic::Ordering::Relaxed);
+        crate::dialogs::LAST_SCREEN.with(|s| s.set(ctx.content_rect().size()));
+        if !self.compact {
+            self.menu_sheet = false;
+        }
         crate::panels::menu_bar(self, ui);
         if self.compact {
             crate::panels::compact_top_bar(self, ui);
@@ -951,6 +971,7 @@ impl eframe::App for App {
                 crate::canvas::show(self, ui);
             }
         });
+        crate::panels::menu_sheet(self, &ctx);
         crate::dialogs::show(self, &ctx);
         crate::dialogs::closing_prompt(self, &ctx);
         crate::panels::toast(self, &ctx);

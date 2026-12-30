@@ -242,28 +242,28 @@ pub fn filter_menu(ui: &mut egui::Ui) -> Option<Effect> {
             out = Some(Effect::Filter(f));
         }
     };
-    ui.menu_button("Blur", |ui| {
+    crate::panels::submenu(ui, "Blur", |ui| {
         item(ui, "Gaussian blur…", Filter::GaussianBlur(GaussianBlur::default()));
         item(ui, "Box blur…", Filter::BoxBlur(BoxBlur::default()));
         item(ui, "Motion blur…", Filter::MotionBlur(MotionBlur::default()));
         item(ui, "Zoom blur…", Filter::RadialZoomBlur(RadialZoomBlur::default()));
     });
-    ui.menu_button("Sharpen", |ui| {
+    crate::panels::submenu(ui, "Sharpen", |ui| {
         item(ui, "Unsharp mask…", Filter::UnsharpMask(UnsharpMask::default()));
         item(ui, "Sharpen…", Filter::Sharpen(Sharpen::default()));
         item(ui, "Clarity…", Filter::Clarity(Clarity::default()));
     });
-    ui.menu_button("Noise", |ui| {
+    crate::panels::submenu(ui, "Noise", |ui| {
         item(ui, "Reduce noise (median)…", Filter::Median(Median::default()));
         item(ui, "Add noise…", Filter::AddNoise(AddNoise::default()));
     });
-    ui.menu_button("Stylize", |ui| {
+    crate::panels::submenu(ui, "Stylize", |ui| {
         item(ui, "Find edges", Filter::EdgeDetect);
         item(ui, "Emboss…", Filter::Emboss(Emboss::default()));
         item(ui, "Pixelate…", Filter::Pixelate(Pixelate::default()));
         item(ui, "Glow…", Filter::Glow(Glow::default()));
     });
-    ui.menu_button("Photo", |ui| {
+    crate::panels::submenu(ui, "Photo", |ui| {
         item(ui, "Vignette…", Filter::Vignette(Vignette::default()));
         item(ui, "Dehaze…", Filter::Dehaze(Dehaze::default()));
     });
@@ -564,8 +564,43 @@ fn curve_editor(ui: &mut egui::Ui, c: &mut adjust::Curves, touch: bool) -> bool 
     changed
 }
 
+/// Set each frame: phone-sized window, so dialogs become full-width panels at the bottom.
+thread_local! {
+    pub static LAST_SCREEN: std::cell::Cell<egui::Vec2> = const { std::cell::Cell::new(egui::Vec2::new(400.0, 800.0)) };
+}
+
+pub static COMPACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn compact() -> bool {
+    COMPACT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// On a phone: full width, along the bottom (the photo stays visible above), scrolling if tall.
+fn phone_window<'a>(w: egui::Window<'a>, ctx: &egui::Context, key: &str) -> egui::Window<'a> {
+    let screen = ctx.content_rect();
+    // its own remembered size/position, separate from the desktop window's
+    let w = w.id(egui::Id::unique(("phone-dialog", key)));
+    let wd = screen.width() - 26.0;
+    w.anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -6.0)).min_width(wd).max_width(wd).min_height(screen.height() * 0.42).max_height(screen.height() * 0.5).vscroll(true)
+}
+
+/// A dialog that sits to the side on desktop (so the picture shows) and along the bottom on a phone.
+fn side_window<'a>(title: impl Into<egui::WidgetText>, ctx: &egui::Context, from_right: f32) -> egui::Window<'a> {
+    let title: egui::WidgetText = title.into();
+    let key = title.text().to_string();
+    let w = egui::Window::new(title).collapsible(false).resizable(false);
+    if compact() { phone_window(w, ctx, &key) } else { w.default_pos(ctx.content_rect().right_top() + vec2(-from_right, 90.0)) }
+}
+
 fn window(title: &str) -> egui::Window<'_> {
-    egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+    let w = egui::Window::new(title).collapsible(false).resizable(false);
+    if compact() {
+        // the context isn't to hand here; the screen size is read from the last frame
+        let screen = LAST_SCREEN.with(|s| s.get());
+        let wd = screen.x - 26.0;
+        return w.id(egui::Id::unique(("phone-dialog", title))).anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -6.0)).min_width(wd).max_width(wd).min_height(screen.y * 0.3).max_height(screen.y * 0.55).vscroll(true);
+    }
+    w.anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
 }
 
 fn ok_cancel(ui: &mut egui::Ui, ok: &str, touch: bool) -> (bool, bool) {
@@ -763,8 +798,21 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             let mut ok = false;
             let mut cancel = false;
             let mut changed = false;
-            egui::Window::new("Layer style").collapsible(false).resizable(false).default_pos(ctx.content_rect().right_top() + vec2(-460.0, 90.0)).show(ctx, |ui| {
-                ui.horizontal(|ui| {
+            side_window("Layer style", ctx, 460.0).show(ctx, |ui| {
+                let body = |ui: &mut egui::Ui| {
+                    if compact() {
+                        // phone: tick box + a drop-down to pick the effect, instead of a tall list
+                        ui.horizontal(|ui| {
+                            let i = *open;
+                            changed |= ui.checkbox(&mut entries[i].enabled, "").changed();
+                            egui::ComboBox::from_id_salt("fx-pick").selected_text(fx_label(&entries[i].effect)).width(200.0).show_ui(ui, |ui| {
+                                for (k, e) in entries.iter().enumerate() {
+                                    let mark = if e.enabled { "✔ " } else { "" };
+                                    ui.selectable_value(open, k, format!("{mark}{}", fx_label(&e.effect)));
+                                }
+                            });
+                        });
+                    } else {
                     ui.vertical(|ui| {
                         for (i, e) in entries.iter_mut().enumerate() {
                             ui.horizontal(|ui| {
@@ -783,9 +831,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             });
                         }
                     });
+                    }
                     ui.separator();
                     ui.vertical(|ui| {
-                        ui.set_min_width(300.0);
+                        if !compact() {
+                            ui.set_min_width(300.0);
+                        }
                         let e = &mut entries[*open];
                         let before_fx = e.effect.clone();
                         egui::Grid::new("fx-style").num_columns(2).spacing(vec2(10.0, if touch { 12.0 } else { 6.0 })).show(ui, |ui| {
@@ -848,7 +899,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             changed = true;
                         }
                     });
-                });
+                };
+                if compact() {
+                    ui.vertical(body);
+                } else {
+                    ui.horizontal(body);
+                }
                 (ok, cancel) = ok_cancel(ui, "OK", touch);
             });
             let id = *layer_id;
@@ -921,7 +977,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             let mut ok = false;
             let mut cancel = false;
             let mut changed = false;
-            egui::Window::new(format!("{} (adjustment layer)", effect.name())).collapsible(false).resizable(false).default_pos(ctx.content_rect().right_top() + vec2(-420.0, 90.0)).show(ctx, |ui| {
+            side_window(format!("{} (adjustment layer)", effect.name()), ctx, 420.0).show(ctx, |ui| {
                 changed = effect_settings(ui, effect, touch);
                 ui.label(RichText::new("Changes everything below this layer. Paint on its mask (black hides) to limit where.").weak());
                 (ok, cancel) = ok_cancel(ui, "OK", touch);
@@ -950,7 +1006,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             let title = effect.name().to_string();
             let mut ok = false;
             let mut cancel = false;
-            egui::Window::new(title).collapsible(false).resizable(false).default_pos(ctx.content_rect().right_top() + vec2(-420.0, 90.0)).show(ctx, |ui| {
+            side_window(title, ctx, 420.0).show(ctx, |ui| {
                 effect_settings(ui, effect, touch);
                 ui.horizontal(|ui| {
                     ui.checkbox(preview, "Preview");
@@ -1231,6 +1287,18 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
     if keep && app.dialog.is_none() {
         app.dialog = Some(dialog);
+    }
+}
+
+fn fx_label(e: &brightwork_core::effects::LayerEffect) -> &'static str {
+    use brightwork_core::effects::LayerEffect as E;
+    match e {
+        E::DropShadow { .. } => "Drop shadow",
+        E::OuterGlow { .. } => "Outer glow",
+        E::InnerShadow { .. } => "Inner shadow",
+        E::InnerGlow { .. } => "Inner glow",
+        E::Stroke { .. } => "Outline",
+        E::ColorOverlay { .. } => "Colour overlay",
     }
 }
 
