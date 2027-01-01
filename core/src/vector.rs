@@ -530,6 +530,94 @@ impl VShape {
 }
 
 /// Closed ellipse of 4 cubics starting at the rightmost point, clockwise on screen.
+// ---------------------------------------------------------------------------------------------
+// Boolean operations
+// ---------------------------------------------------------------------------------------------
+
+/// How shapes combine (the list's order is bottom to top).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoolOp {
+    /// Everything any shape covers.
+    Unite,
+    /// The shapes below, minus the top shape.
+    Subtract,
+    /// Only where all the shapes overlap.
+    Intersect,
+    /// Where an odd number of shapes overlap (overlaps become holes).
+    Exclude,
+}
+
+impl BoolOp {
+    pub const ALL: [BoolOp; 4] = [BoolOp::Unite, BoolOp::Subtract, BoolOp::Intersect, BoolOp::Exclude];
+    pub fn name(self) -> &'static str {
+        match self {
+            BoolOp::Unite => "Unite",
+            BoolOp::Subtract => "Subtract top shape",
+            BoolOp::Intersect => "Keep only the overlap",
+            BoolOp::Exclude => "Cut out the overlap",
+        }
+    }
+}
+
+type Rings = Vec<Vec<[f64; 2]>>;
+
+/// A shape's filled area as clean outlines (outer edges and holes wound opposite ways).
+fn area_of(shape: &VShape) -> Rings {
+    use i_overlay::float::simplify::SimplifyShape;
+    let rings: Rings = shape
+        .paths
+        .iter()
+        .map(|sp| flatten_sub(sp, 0.15).pts.iter().map(|p| [p.0 as f64, p.1 as f64]).collect::<Vec<_>>())
+        .filter(|r| r.len() >= 3)
+        .collect();
+    if rings.is_empty() {
+        return vec![];
+    }
+    let rule = match shape.fill_rule {
+        FillRule::NonZero => i_overlay::core::fill_rule::FillRule::NonZero,
+        FillRule::EvenOdd => i_overlay::core::fill_rule::FillRule::EvenOdd,
+    };
+    rings.simplify_shape(rule).into_iter().flatten().collect()
+}
+
+fn overlay(a: &Rings, b: &Rings, op: i_overlay::core::overlay_rule::OverlayRule) -> Rings {
+    use i_overlay::float::single::SingleFloatOverlay;
+    a.overlay(b, op, i_overlay::core::fill_rule::FillRule::NonZero).into_iter().flatten().collect()
+}
+
+/// Combine shapes (bottom first) into one, styled like the bottom shape. None if fewer than two.
+/// The result's edges are straight segments between many points (curves are followed closely).
+pub fn combine(shapes: &[VShape], op: BoolOp) -> Option<VShape> {
+    use i_overlay::core::overlay_rule::OverlayRule as R;
+    if shapes.len() < 2 {
+        return None;
+    }
+    let areas: Vec<Rings> = shapes.iter().map(area_of).collect();
+    let fold = |rule: R, list: &[Rings]| list[1..].iter().fold(list[0].clone(), |acc, b| overlay(&acc, b, rule));
+    let rings = match op {
+        BoolOp::Unite => fold(R::Union, &areas),
+        BoolOp::Intersect => fold(R::Intersect, &areas),
+        BoolOp::Exclude => fold(R::Xor, &areas),
+        BoolOp::Subtract => {
+            let (top, rest) = areas.split_last().expect("two or more");
+            overlay(&fold(R::Union, rest), top, R::Difference)
+        }
+    };
+    let paths = rings
+        .into_iter()
+        .filter(|r| r.len() >= 3)
+        .map(|r| SubPath { nodes: r.into_iter().map(|p| Node::corner((p[0] as f32, p[1] as f32))).collect(), closed: true })
+        .collect();
+    let base = &shapes[0];
+    Some(VShape { name: match op {
+        BoolOp::Unite => "United shape",
+        BoolOp::Subtract => "Cut shape",
+        BoolOp::Intersect => "Overlap",
+        BoolOp::Exclude => "Shape with holes",
+    }
+    .to_string(), paths, fill_rule: FillRule::NonZero, ..base.clone() })
+}
+
 pub fn ellipse_path(c: Pt, rx: f32, ry: f32) -> SubPath {
     let nodes = (0..4)
         .map(|i| {
@@ -1783,6 +1871,51 @@ pub fn from_svg(text: &str) -> Result<(VectorLayer, (f32, f32)), String> {
 // ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod bool_tests {
+    use super::*;
+
+    fn square(x: f32, y: f32, s: f32) -> VShape {
+        let mut v = VShape::from_polygon(&[(x, y), (x + s, y), (x + s, y + s), (x, y + s)], true);
+        v.fill = Some([255, 0, 0, 255]);
+        v
+    }
+
+    fn area(v: &VShape) -> f32 {
+        // rendered coverage, in px
+        let img = render(&VectorLayer { shapes: vec![v.clone()] }, 40, 40);
+        img.pixels().map(|p| p.0[3] as f32 / 255.0).sum()
+    }
+
+    #[test]
+    fn boolean_operations_on_two_overlapping_squares() {
+        // 20×20 at (0,0) and at (10,10): overlap 10×10
+        let (a, b) = (square(0.0, 0.0, 20.0), square(10.0, 10.0, 20.0));
+        let s = [a, b];
+        let check = |op, want: f32| {
+            let got = area(&combine(&s, op).unwrap());
+            assert!((got - want).abs() < 4.0, "{op:?}: {got} vs {want}");
+        };
+        check(BoolOp::Unite, 700.0);
+        check(BoolOp::Subtract, 300.0);
+        check(BoolOp::Intersect, 100.0);
+        check(BoolOp::Exclude, 600.0);
+        assert!(combine(&s[..1], BoolOp::Unite).is_none());
+        assert_eq!(combine(&s, BoolOp::Unite).unwrap().fill, Some([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn subtracting_a_circle_makes_a_hole() {
+        let a = square(0.0, 0.0, 40.0);
+        let mut c = VShape::new("c", vec![ellipse_path((20.0, 20.0), 10.0, 10.0)]);
+        c.fill = Some([0, 0, 0, 255]);
+        let r = combine(&[a, c], BoolOp::Subtract).unwrap();
+        assert_eq!(r.paths.len(), 2);
+        let want = 1600.0 - std::f32::consts::PI * 100.0;
+        assert!((area(&r) - want).abs() < 6.0, "{}", area(&r));
+    }
+}
 
 #[cfg(test)]
 mod tests {

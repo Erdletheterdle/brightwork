@@ -230,6 +230,25 @@ fn checks(dir: &Path) -> Vec<(&'static str, Box<dyn FnOnce() -> Check>)> {
             ensure(shape.paths.len() >= 8, "text to shapes made too few outlines")?;
             Ok(format!("{} letter outlines, font {}", shape.paths.len(), font.map_or("built-in".into(), |p| p.display().to_string())))
         })),
+        ("combine shapes", Box::new(|| {
+            use brightwork_core::vector::{combine, ellipse_path, BoolOp, VShape, VectorLayer};
+            let mut sq = VShape::from_polygon(&[(10.0, 10.0), (90.0, 10.0), (90.0, 90.0), (10.0, 90.0)], true);
+            sq.fill = Some([200, 30, 30, 255]);
+            let mut c = VShape::new("c", vec![ellipse_path((50.0, 50.0), 25.0, 25.0)]);
+            c.fill = Some([0, 0, 0, 255]);
+            let mut doc = Document::new(100, 100, [255, 255, 255, 255]).map_err(|e| e.to_string())?;
+            doc.add_layer(Layer::vector("square", VectorLayer { shapes: vec![sq.clone()] }, 100, 100));
+            doc.add_layer(Layer::vector("circle", VectorLayer { shapes: vec![c.clone()] }, 100, 100));
+            doc.combine_shapes(BoolOp::Subtract)?;
+            ensure(doc.layers.len() == 2, "the two shape layers weren't merged")?;
+            let px = doc.composite();
+            ensure(px.get_pixel(50, 50).0 == [255, 255, 255, 255], "the circle didn't cut a hole")?;
+            ensure(px.get_pixel(15, 15).0[0] == 200, "the square lost its colour")?;
+            for op in BoolOp::ALL {
+                ensure(combine(&[sq.clone(), c.clone()], op).is_some_and(|s| !s.paths.is_empty()), op.name())?;
+            }
+            Ok("unite, subtract, overlap and cut-out all work".into())
+        })),
         ("layer groups", Box::new({
             let dir = dir.to_path_buf();
             move || {

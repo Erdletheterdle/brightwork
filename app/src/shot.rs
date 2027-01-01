@@ -96,6 +96,15 @@ impl App {
                     "caf" => self.content_aware_fill(ctx),
                     "sheet" => self.sheet = true,
                     "menu" => self.menu_sheet = true,
+                    "combine" => {
+                        let op = match v {
+                            "unite" => brightwork_core::vector::BoolOp::Unite,
+                            "intersect" => brightwork_core::vector::BoolOp::Intersect,
+                            "exclude" => brightwork_core::vector::BoolOp::Exclude,
+                            _ => brightwork_core::vector::BoolOp::Subtract,
+                        };
+                        self.combine_shapes(op);
+                    }
                     "group" => self.edit("Group", |d| {
                         d.group_active();
                         Ok(true)
@@ -141,6 +150,21 @@ impl App {
                             let mut img = image::RgbaImage::new(d.width, d.height);
                             draw(&mut img, &ShapeKind::Star { points: 5, inner: 0.45 }, (w * 0.3, h * 0.25), (w * 0.7, h * 0.7), 0.0, &ShapeStyle { fill: Some([250, 200, 40, 255]), stroke: None });
                             d.add_layer(brightwork_core::Layer::new("Star", img));
+                            Ok(true)
+                        });
+                    }
+                    "vcircle" | "vstar" => {
+                        use brightwork_core::{shapes::ShapeKind, vector::{VShape, VectorLayer}};
+                        let star = k == "vstar";
+                        self.edit("Shape", |d| {
+                            let (w, h) = (d.width as f32, d.height as f32);
+                            let (kind, p0, p1, fill) = if star {
+                                (ShapeKind::Star { points: 5, inner: 0.45 }, (w * 0.35, h * 0.3), (w * 0.75, h * 0.7), [250, 200, 40, 255])
+                            } else {
+                                (ShapeKind::Ellipse, (w * 0.15, h * 0.2), (w * 0.65, h * 0.7), [40, 90, 220, 255])
+                            };
+                            let shape = VShape::from_kind(&kind, p0, p1, 0.0, Some(fill), None);
+                            d.add_layer(brightwork_core::Layer::vector(if star { "Star" } else { "Circle" }, VectorLayer { shapes: vec![shape] }, d.width, d.height));
                             Ok(true)
                         });
                     }

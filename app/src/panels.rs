@@ -381,6 +381,18 @@ fn layer_menu(app: &mut App, ui: &mut egui::Ui) {
             Ok(true)
         });
     }
+    let is_shape = app.tab().is_some_and(|t| t.doc.active_layer().vector.is_some());
+    if is_shape {
+        submenu(ui, "Combine shapes", |ui| {
+            ui.label(RichText::new("Uses this layer's shapes, or this shape and the shape layer below it").weak());
+            for op in brightwork_core::vector::BoolOp::ALL {
+                if ui.button(op.name()).clicked() {
+                    app.combine_shapes(op);
+                    ui.close();
+                }
+            }
+        });
+    }
     let is_group = app.tab().is_some_and(|t| t.doc.active_layer().is_group);
     if is_group && ui.button("Ungroup (Ctrl+Shift+G)").clicked() {
         app.edit("Ungroup", |d| Ok(d.ungroup()));

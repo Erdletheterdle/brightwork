@@ -139,6 +139,22 @@ impl App {
         self.text_at(x, y);
     }
 
+    /// Unite / subtract / intersect / exclude shapes (Layer menu).
+    pub fn combine_shapes(&mut self, op: brightwork_core::vector::BoolOp) {
+        let Some(t) = self.tab_mut() else { return };
+        let before = t.doc.clone();
+        match t.doc.combine_shapes(op) {
+            Ok(_) => {
+                t.refresh();
+                t.commit(op.name(), before);
+            }
+            Err(e) => {
+                t.doc = before;
+                self.error(e);
+            }
+        }
+    }
+
     /// Turn the active text layer into vector shapes (reshape the letters with the Pen tool).
     pub fn text_to_shapes(&mut self) {
         self.edit("Text to shapes", |d| {

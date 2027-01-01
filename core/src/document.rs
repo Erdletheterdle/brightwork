@@ -737,6 +737,16 @@ impl Document {
         if self.layers[i - 1].no_pixels() || self.layers[i - 1].parent != top.parent {
             return false;
         }
+        // two shape layers: the top's shapes join the layer below and stay editable
+        if self.merges_as_shapes(i) {
+            let shapes = top.vector.clone().expect("vector").shapes;
+            let below = &mut self.layers[i - 1];
+            below.vector.as_mut().expect("vector").shapes.extend(shapes);
+            below.render_vector();
+            self.layers.remove(i);
+            self.active = i - 1;
+            return true;
+        }
         let below = &mut self.layers[i - 1];
         if let (Some(adj), true) = (&top.adjustment, top.visible) {
             // bake the adjustment into the layer below
@@ -779,6 +789,47 @@ impl Document {
         self.active = i - 1;
         // layers that were clipped to the merged layer now clip to the one it merged into
         true
+    }
+
+    /// Would merging layer `i` down keep its shapes? (Both shape layers, and the top one plain.)
+    fn merges_as_shapes(&self, i: usize) -> bool {
+        if i == 0 {
+            return false;
+        }
+        let (t, b) = (&self.layers[i], &self.layers[i - 1]);
+        t.vector.is_some()
+            && b.vector.is_some()
+            && t.visible
+            && t.opacity >= 1.0
+            && t.blend == BlendMode::Normal
+            && t.mask.is_none()
+            && t.effects.is_empty()
+            && !t.clip
+            && t.parent == b.parent
+    }
+
+    /// Combine the shapes on the active layer. With only one shape there, the shape layer
+    /// below is merged in first (so: draw a circle, draw a star, then Subtract cuts the star out).
+    pub fn combine_shapes(&mut self, op: crate::vector::BoolOp) -> Result<bool, String> {
+        let n = self.active_layer().vector.as_ref().map_or(0, |v| v.shapes.len());
+        if n == 0 {
+            return Err("Pick a shape layer (drawn with the Shape or Pen tool).".into());
+        }
+        if n == 1 {
+            if !self.merges_as_shapes(self.active) {
+                return Err("Combining needs two shapes: draw another shape just above or below this one, or put both on one layer with Merge down.".into());
+            }
+            self.merge_down();
+        }
+        let l = self.active_layer_mut();
+        let v = l.vector.as_mut().expect("vector layer");
+        let shape = crate::vector::combine(&v.shapes, op).ok_or("Combining needs two shapes.")?;
+        if shape.paths.is_empty() {
+            return Err("Nothing would be left: the shapes don't overlap that way.".into());
+        }
+        v.shapes = vec![shape];
+        l.render_vector();
+        Ok(true)
     }
 
     /// Flatten the active group into one layer (what it shows, with its opacity applied).
