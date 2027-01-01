@@ -1206,7 +1206,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         }
                     });
                     ui.separator();
-                    close = ui.add(egui::Button::new("Cancel").min_size(vec2(120.0, row))).clicked();
+                    close = ui.add(egui::Button::new("Cancel").min_size(vec2(120.0, row))).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
                 });
             if let Some(p) = go {
                 *dir = p;
@@ -1239,7 +1239,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         app.error("Couldn't create the Pictures/Brightwork folder.");
                     }
                 }
-                let cancel = ui.add(egui::Button::new("Cancel").min_size(size)).clicked();
+                let cancel = ui.add(egui::Button::new("Cancel").min_size(size)).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
                 keep = pick.is_none() && !cancel;
             });
         }

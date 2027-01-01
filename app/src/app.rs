@@ -981,4 +981,29 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.save_prefs(storage);
     }
+
+    /// Android's Back gesture: close the menu panel or layers panel if open, otherwise act like Escape
+    /// (cancels a dialog, a transform, a crop…). It never closes the app.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let mut back = false;
+        raw.events.retain(|e| {
+            let is_back = matches!(e, egui::Event::Key { key: egui::Key::BrowserBack, .. });
+            if is_back && matches!(e, egui::Event::Key { pressed: true, .. }) {
+                back = true;
+            }
+            !is_back
+        });
+        if !back {
+            return;
+        }
+        if self.menu_sheet {
+            self.menu_sheet = false;
+        } else if self.sheet && self.dialog.is_none() {
+            self.sheet = false;
+        } else {
+            for pressed in [true, false] {
+                raw.events.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
+            }
+        }
+    }
 }
