@@ -141,6 +141,8 @@ pub struct App {
     styled_compact: bool,
     /// Text size was chosen this session (until then, new text is sized to the picture).
     pub text_sized: bool,
+    /// Touch: tapping layer rows adds them to the picked layers (what Ctrl-click does).
+    pub pick_many: bool,
     touch_mode_auto: bool,
     pub export: ExportOptions,
     pub recent: Vec<PathBuf>,
@@ -179,6 +181,7 @@ impl App {
             top_bar_bottom: 60.0,
             styled_compact: false,
             text_sized: false,
+            pick_many: false,
             touch_mode_auto: stored("touch_mode_auto").as_deref() != Some("0"),
             export: ExportOptions::default(),
             recent: stored("recent").map(|s| s.lines().map(PathBuf::from).collect()).unwrap_or_default(),
@@ -830,7 +833,7 @@ impl App {
             self.edit("Ungroup", |d| Ok(d.ungroup()));
         } else if pressed(cmd, Key::G) {
             self.edit("Group", |d| {
-                d.group_active();
+                d.group_picked();
                 Ok(true)
             });
         }

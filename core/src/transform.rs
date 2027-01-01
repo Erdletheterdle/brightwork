@@ -477,9 +477,35 @@ pub fn shown_bounds(doc: &Document, i: usize) -> Option<Rect> {
         .reduce(|a, b| a.union(&b))
 }
 
-/// Line the active layer (or group) up with the selection, or with the canvas if nothing is selected.
+/// Move every picked layer (or just the active one) by (dx, dy).
+pub fn offset_picked(doc: &mut Document, dx: i64, dy: i64) {
+    let a = doc.active;
+    for i in doc.picks() {
+        doc.active = i;
+        offset_layer(doc, dx, dy);
+    }
+    doc.active = a;
+}
+
+/// Line the picked layers up with the selection; with nothing selected, several picked layers line
+/// up with each other (the box around them all) and a single one with the canvas.
 pub fn align_layer(doc: &mut Document, to: AlignTo) -> bool {
-    let target = doc.selection.as_deref().and_then(crate::selection::bounds).unwrap_or(doc.bounds());
+    let picks = doc.picks();
+    let target = doc.selection.as_deref().and_then(crate::selection::bounds).or_else(|| {
+        (picks.len() > 1).then(|| picks.iter().filter_map(|&i| shown_bounds(doc, i)).reduce(|a, b| a.union(&b))).flatten()
+    });
+    let target = target.unwrap_or(doc.bounds());
+    let a = doc.active;
+    let mut moved = false;
+    for i in picks {
+        doc.active = i;
+        moved |= align_one(doc, to, target);
+    }
+    doc.active = a;
+    moved
+}
+
+fn align_one(doc: &mut Document, to: AlignTo, target: Rect) -> bool {
     let Some(b) = shown_bounds(doc, doc.active) else { return false };
     let (tx, ty, tw, th) = (target.x as i64, target.y as i64, target.w as i64, target.h as i64);
     let (bx, by, bw, bh) = (b.x as i64, b.y as i64, b.w as i64, b.h as i64);
@@ -498,20 +524,27 @@ pub fn align_layer(doc: &mut Document, to: AlignTo) -> bool {
     true
 }
 
-/// Space out the layers inside the active group (or the group the active layer is in) evenly,
-/// left to right or top to bottom. The outermost two stay put. Needs three or more.
+/// Space out the picked layers (or, with one picked, the layers inside the active group or the
+/// group the active layer is in) evenly, left to right or top to bottom. The outermost two stay put.
+/// Needs three or more.
 pub fn distribute(doc: &mut Document, across: bool) -> Result<bool, String> {
     let a = doc.active;
-    let gid = if doc.layers[a].is_group { doc.layers[a].id } else { doc.layers[a].parent.ok_or("Put the layers to space out in a group, then pick the group.")? };
-    let mut items: Vec<(u64, f32)> = (0..doc.layers.len())
-        .filter(|&i| doc.layers[i].parent == Some(gid))
+    let picks = doc.picks();
+    let members: Vec<usize> = if picks.len() > 1 {
+        picks
+    } else {
+        let gid = if doc.layers[a].is_group { doc.layers[a].id } else { doc.layers[a].parent.ok_or("Pick three or more layers (Ctrl-click them), or a group, to space out.")? };
+        (0..doc.layers.len()).filter(|&i| doc.layers[i].parent == Some(gid)).collect()
+    };
+    let mut items: Vec<(u64, f32)> = members
+        .into_iter()
         .filter_map(|i| {
             let b = shown_bounds(doc, i)?;
             Some((doc.layers[i].id, if across { b.x as f32 + b.w as f32 / 2.0 } else { b.y as f32 + b.h as f32 / 2.0 }))
         })
         .collect();
     if items.len() < 3 {
-        return Err("Spacing out needs three or more layers with something on them in the group.".into());
+        return Err("Spacing out needs three or more layers with something on them.".into());
     }
     items.sort_by(|p, q| p.1.total_cmp(&q.1));
     let (first, last) = (items[0].1, items[items.len() - 1].1);
@@ -652,6 +685,49 @@ mod tests {
         assert_eq!(d.guides.iter().filter(|g| !g.vertical).count(), 0);
         rotate(&mut d, 10.0, true, [0; 4]).unwrap();
         assert!(d.guides.is_empty());
+    }
+
+    #[test]
+    fn align_and_distribute_picked_layers() {
+        use crate::Layer;
+        let mut doc = Document::new(100, 40, [0, 0, 0, 0]).unwrap();
+        let blob = |x: u32, y: u32| {
+            let mut img = RgbaImage::new(100, 40);
+            for dy in 0..4 {
+                for dx in 0..4 {
+                    img.put_pixel(x + dx, y + dy, image::Rgba([255, 0, 0, 255]));
+                }
+            }
+            Layer::new("blob", img)
+        };
+        for (x, y) in [(10, 5), (30, 20), (80, 12)] {
+            doc.add_layer(blob(x, y));
+        }
+        doc.pick_only(1);
+        doc.pick_range(3);
+        // with nothing selected, several layers line up with each other: top edges to the highest (y 5)
+        assert!(align_layer(&mut doc, AlignTo::Top));
+        for i in 1..=3 {
+            assert_eq!(shown_bounds(&doc, i).unwrap().y, 5, "layer {i}");
+        }
+        // right edges to the rightmost (x 84)
+        assert!(align_layer(&mut doc, AlignTo::Right));
+        for i in 1..=3 {
+            assert_eq!(shown_bounds(&doc, i).unwrap().x + 4, 84, "layer {i}");
+        }
+        // spread three picked layers out (no group needed)
+        let mut doc = Document::new(100, 40, [0, 0, 0, 0]).unwrap();
+        for (x, y) in [(10, 5), (20, 5), (80, 5)] {
+            doc.add_layer(blob(x, y));
+        }
+        doc.pick_only(1);
+        doc.pick_range(3);
+        assert!(distribute(&mut doc, true).unwrap());
+        let xs: Vec<u32> = (1..=3).map(|i| shown_bounds(&doc, i).unwrap().x).collect();
+        assert_eq!(xs, vec![10, 45, 80]);
+        // moving them moves all three
+        offset_picked(&mut doc, 0, 10);
+        assert!((1..=3).all(|i| shown_bounds(&doc, i).unwrap().y == 15));
     }
 
     #[test]

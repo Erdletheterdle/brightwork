@@ -359,6 +359,44 @@ fn checks(dir: &Path) -> Vec<(&'static str, Box<dyn FnOnce() -> Check>)> {
                 Ok("hide, move and save work".into())
             }
         })),
+        ("picking several layers", Box::new(|| {
+            use brightwork_core::document::DropPlace;
+            use transform::{align_layer, distribute, offset_picked, shown_bounds, AlignTo};
+            let mut d = Document::new(200, 100, [0, 0, 0, 0]).map_err(|e| e.to_string())?;
+            for x in [10u32, 40, 170] {
+                let mut img = image::RgbaImage::new(200, 100);
+                for y in 20..30 {
+                    for dx in 0..10 {
+                        img.put_pixel(x + dx, y + x / 10, image::Rgba([0, 0, 255, 255]));
+                    }
+                }
+                d.add_layer(Layer::new(format!("box {x}"), img));
+            }
+            // Ctrl-click two, Shift-click a run
+            d.pick_only(1);
+            d.toggle_pick(3);
+            ensure(d.picks() == vec![1, 3], "Ctrl-click didn't add a layer")?;
+            d.pick_only(1);
+            d.pick_range(3);
+            ensure(d.picks() == vec![1, 2, 3], "Shift-click didn't pick the run")?;
+            // line up with each other, space out, move together
+            ensure(align_layer(&mut d, AlignTo::Top), "align")?;
+            ensure((1..=3).all(|i| shown_bounds(&d, i).is_some_and(|b| b.y == 21)), "tops didn't line up with the highest")?;
+            distribute(&mut d, true)?;
+            let xs: Vec<u32> = (1..=3).filter_map(|i| shown_bounds(&d, i)).map(|b| b.x).collect();
+            ensure(xs == [10, 90, 170], &format!("spacing came out {xs:?}"))?;
+            offset_picked(&mut d, 0, 5);
+            ensure((1..=3).all(|i| shown_bounds(&d, i).is_some_and(|b| b.y == 26)), "didn't all move")?;
+            // drag them under the background, group them, delete them
+            ensure(d.move_picked_to(0, DropPlace::Below), "drag")?;
+            ensure(d.layers[3].name == "Background" && d.picks() == vec![0, 1, 2], "dragged layers out of order")?;
+            d.group_picked();
+            d.groups_ok()?;
+            let g = d.layers[d.active].id;
+            ensure(d.layers.iter().filter(|l| l.parent == Some(g)).count() == 3, "group didn't take all three")?;
+            ensure(d.delete_layer() && d.layers.len() == 1, "deleting the group")?;
+            Ok("Ctrl- and Shift-click; line up, space out, move, drag, group, delete".into())
+        })),
         ("select colour range", Box::new(|| {
             let img = photo(300, 200);
             let c = img.get_pixel(150, 100).0;

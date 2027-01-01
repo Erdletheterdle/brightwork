@@ -38,21 +38,24 @@ fn key_named(name: &str) -> Option<egui::Key> {
 }
 
 /// Input steps (positions in points, as the window's layout uses them):
-/// `move=x,y` `click=x,y` `rclick=x,y` `dclick=x,y` `drag=x1,y1,x2,y2` `key=ctrl+shift+g` `type=words` `wait=frames`
+/// `move=x,y` `click=x,y` `ctrlclick=x,y` `shiftclick=x,y` `rclick=x,y` `dclick=x,y` `drag=x1,y1,x2,y2`
+/// `key=ctrl+shift+g` `type=words` `wait=frames`
 fn input_frames(k: &str, v: &str) -> Option<Vec<Vec<egui::Event>>> {
     use egui::{Event, PointerButton, Pos2};
-    let press = |p: Pos2, b: PointerButton, down: bool| Event::PointerButton { pos: p, button: b, pressed: down, modifiers: Default::default() };
+    // Ctrl or Shift held down through the click (egui reads held keys from ModifiersChanged)
+    let held = modifiers(k == "ctrlclick", k == "shiftclick");
+    let press = |p: Pos2, b: PointerButton, down: bool| Event::PointerButton { pos: p, button: b, pressed: down, modifiers: held };
     let frames = match k {
-        "click" | "rclick" | "dclick" => {
+        "click" | "ctrlclick" | "shiftclick" | "rclick" | "dclick" => {
             let n = nums(v);
             let p = Pos2::new(*n.first()?, *n.get(1)?);
             let b = if k == "rclick" { PointerButton::Secondary } else { PointerButton::Primary };
-            let mut f = vec![vec![Event::PointerMoved(p)], vec![press(p, b, true)], vec![press(p, b, false)]];
+            let mut f = vec![vec![Event::ModifiersChanged(held), Event::PointerMoved(p)], vec![press(p, b, true)], vec![press(p, b, false)]];
             if k == "dclick" {
                 f.push(vec![press(p, b, true)]);
                 f.push(vec![press(p, b, false)]);
             }
-            f.extend([vec![], vec![], vec![]]);
+            f.extend([vec![Event::ModifiersChanged(Default::default())], vec![], vec![]]);
             f
         }
         "drag" => {
@@ -92,7 +95,7 @@ pub fn from_env() -> Option<Shot> {
         let (k, v) = step.split_once('=').unwrap_or((step, ""));
         match input_frames(k, v) {
             Some(f) => input.extend(f),
-            None if matches!(k, "click" | "rclick" | "dclick" | "drag" | "key" | "type" | "wait" | "move") => eprintln!("shot: can't read step {step:?}"),
+            None if matches!(k, "click" | "ctrlclick" | "shiftclick" | "rclick" | "dclick" | "drag" | "key" | "type" | "wait" | "move") => eprintln!("shot: can't read step {step:?}"),
             None => script.push(step.to_string()),
         }
     }

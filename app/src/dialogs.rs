@@ -145,9 +145,9 @@ impl App {
         self.text_at(at, at);
     }
 
-    /// The active layer (a group: with everything inside) can't be moved or turned as a whole. Says why.
+    /// The picked layers (groups: with everything inside) can't be moved or turned as a whole. Says why.
     pub fn block_locked(&mut self) -> bool {
-        let locked = self.tab().is_some_and(|t| t.doc.block_locked(t.doc.active));
+        let locked = self.tab().is_some_and(|t| t.doc.picks().into_iter().any(|i| t.doc.block_locked(i)));
         if locked {
             self.error("A locked layer can't move. Unlock it in the Layers panel.");
         }
@@ -166,12 +166,16 @@ impl App {
     pub fn distribute(&mut self, across: bool) {
         // the whole group moves layers around, so any lock in it refuses
         let group_locked = self.tab().is_some_and(|t| {
+            let picks = t.doc.picks();
+            if picks.len() > 1 {
+                return picks.into_iter().any(|i| t.doc.block_locked(i));
+            }
             let a = t.doc.active;
             let g = if t.doc.layers[a].is_group { Some(a) } else { t.doc.layers[a].parent.and_then(|id| t.doc.layers.iter().position(|l| l.id == id)) };
             g.is_some_and(|g| t.doc.block_locked(g))
         });
         if group_locked {
-            self.error("A layer in this group is locked. Unlock it in the Layers panel to space them out.");
+            self.error("One of these layers is locked. Unlock it in the Layers panel to space them out.");
             return;
         }
         self.edit("Space out", |d| brightwork_core::transform::distribute(d, across));

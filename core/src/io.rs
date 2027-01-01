@@ -442,7 +442,7 @@ pub fn open_project(path: &Path) -> Result<Document, IoError> {
     };
     let active = meta.active.min(layers.len() - 1);
     let guides = meta.guides.iter().copied().filter(|g| g.at.is_finite() && g.at >= 0.0 && g.at <= if g.vertical { meta.width } else { meta.height } as f32).collect();
-    let mut doc = Document { width: meta.width, height: meta.height, layers, active, selection, guides };
+    let mut doc = Document { width: meta.width, height: meta.height, layers, active, selection, guides, picked: vec![] };
     if doc.groups_ok().is_err() || doc.layers.iter().all(|l| l.is_group) {
         // a damaged group layout: keep every layer, drop the groups
         doc.layers.retain(|l| !l.is_group);

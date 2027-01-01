@@ -828,13 +828,14 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
                     tab.guide_drag = Some(GuideDrag { index: Some(i), vertical: g.vertical, at: g.at, inside: true });
                     return;
                 }
-                tab.move_bounds = snap.then(|| brightwork_core::transform::shown_bounds(&tab.doc, tab.doc.active)).flatten();
-                if tab.doc.block_locked(tab.doc.active) {
+                let picks = tab.doc.picks();
+                tab.move_bounds = snap.then(|| picks.iter().filter_map(|&i| brightwork_core::transform::shown_bounds(&tab.doc, i)).reduce(|a, b| a.union(&b))).flatten();
+                if picks.iter().any(|&i| tab.doc.block_locked(i)) {
                     app.layer_locked();
                     return;
                 }
                 tab.interaction = Interaction::Moving { start: p, original: tab.doc.active_layer().pixels.clone(), offset: (0, 0), shown: (0, 0) };
-                // (a group moves everything inside when you let go; no live preview)
+                // (a group, or several picked layers, move when you let go; no live preview)
             }
             let snapped = match (&tab.interaction, tab.move_bounds) {
                 (Interaction::Moving { start, .. }, Some(b)) => Some(snap_move(tab, &app.settings, b, p - *start, app.touch_mode)),
@@ -843,7 +844,7 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
             let tab = &mut app.tabs[idx];
             if let Interaction::Moving { start, original, offset, shown } = &mut tab.interaction {
                 *offset = snapped.unwrap_or(((p.x - start.x).round() as i64, (p.y - start.y).round() as i64));
-                if *offset != *shown && !tab.doc.active_layer().is_group {
+                if *offset != *shown && !tab.doc.active_layer().is_group && tab.doc.picks().len() == 1 {
                     *shown = *offset;
                     let mut out = RgbaImage::new(tab.doc.width, tab.doc.height);
                     image::imageops::replace(&mut out, original.as_ref(), offset.0, offset.1);
@@ -853,10 +854,11 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
             }
             if response.drag_stopped() {
                 if let Interaction::Moving { original, offset, .. } = std::mem::replace(&mut tab.interaction, Interaction::None) {
-                    if offset != (0, 0) && tab.doc.active_layer().is_group {
+                    if offset != (0, 0) && (tab.doc.active_layer().is_group || tab.doc.picks().len() > 1) {
                         let before = tab.doc.clone();
-                        brightwork_core::transform::offset_layer(&mut tab.doc, offset.0, offset.1);
-                        tab.commit("Move group", before);
+                        let label = if tab.doc.picks().len() > 1 { "Move layers" } else { "Move group" };
+                        brightwork_core::transform::offset_picked(&mut tab.doc, offset.0, offset.1);
+                        tab.commit(label, before);
                     } else if offset != (0, 0) {
                         let mut before = tab.doc.clone();
                         before.active_layer_mut().pixels = original;

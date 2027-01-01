@@ -314,6 +314,9 @@ pub struct Document {
     pub selection: Option<Arc<GrayImage>>,
     /// Guide lines for lining things up (they don't print).
     pub guides: Vec<Guide>,
+    /// Layers picked together in the Layers panel (ids). Only counts while it includes the
+    /// active layer, so anything that moves the active layer elsewhere quietly ends it.
+    pub picked: Vec<u64>,
 }
 
 /// A guide line: `vertical` ones sit at x = `at`, the others at y = `at` (canvas pixels).
@@ -360,13 +363,13 @@ impl Document {
     /// A new document with one filled background layer.
     pub fn new(width: u32, height: u32, background: [u8; 4]) -> Result<Self, DocError> {
         check_size(width, height)?;
-        Ok(Document { width, height, layers: vec![Layer::filled("Background", width, height, background)], active: 0, selection: None, guides: vec![] })
+        Ok(Document { width, height, layers: vec![Layer::filled("Background", width, height, background)], active: 0, selection: None, guides: vec![], picked: vec![] })
     }
 
     pub fn from_image(img: RgbaImage, name: &str) -> Result<Self, DocError> {
         check_size(img.width(), img.height())?;
         let (width, height) = img.dimensions();
-        Ok(Document { width, height, layers: vec![Layer::new(name, img)], active: 0, selection: None, guides: vec![] })
+        Ok(Document { width, height, layers: vec![Layer::new(name, img)], active: 0, selection: None, guides: vec![], picked: vec![] })
     }
 
     pub fn bounds(&self) -> Rect {
@@ -680,6 +683,144 @@ impl Document {
         let i = self.index_of(src_id).expect("moved layer");
         self.layers[i].parent = parent;
         self.active = i;
+        true
+    }
+
+    /// The layers picked together, as indices from the bottom, leaving out anything inside a picked
+    /// group (it goes along with the group). Just the active layer when there's no multi-pick.
+    pub fn picks(&self) -> Vec<usize> {
+        let a = self.layers[self.active].id;
+        if self.picked.len() < 2 || !self.picked.contains(&a) {
+            return vec![self.active];
+        }
+        let mut out: Vec<usize> = self.picked.iter().filter_map(|&id| self.index_of(id)).collect();
+        out.sort_unstable();
+        out.dedup();
+        let groups: Vec<u64> = out.iter().filter(|&&i| self.layers[i].is_group).map(|&i| self.layers[i].id).collect();
+        out.retain(|&i| !groups.iter().any(|&g| g != self.layers[i].id && self.is_inside(i, g)));
+        out
+    }
+
+    /// Is layer `i` one of several picked layers (or the active one)?
+    pub fn is_picked(&self, i: usize) -> bool {
+        i == self.active || (self.picked.contains(&self.layers[self.active].id) && self.picked.contains(&self.layers[i].id))
+    }
+
+    /// Pick just one layer.
+    pub fn pick_only(&mut self, i: usize) {
+        self.active = i.min(self.layers.len() - 1);
+        self.picked.clear();
+    }
+
+    /// Ctrl-click: add layer `i` to the picked layers (it becomes the active one), or take it out.
+    pub fn toggle_pick(&mut self, i: usize) {
+        if i >= self.layers.len() {
+            return;
+        }
+        let a = self.layers[self.active].id;
+        if !self.picked.contains(&a) {
+            self.picked = vec![a];
+        }
+        let id = self.layers[i].id;
+        if let Some(k) = self.picked.iter().position(|&p| p == id) {
+            if self.picked.len() == 1 {
+                return; // always keep one layer picked
+            }
+            self.picked.remove(k);
+            if i == self.active {
+                let next = *self.picked.last().expect("one left");
+                self.active = self.index_of(next).unwrap_or(0);
+            }
+        } else {
+            self.picked.push(id);
+            self.active = i;
+        }
+        if self.picked.len() < 2 {
+            self.picked.clear();
+        }
+    }
+
+    /// Shift-click: pick every layer from the active one to layer `i` (skipping ones folded away).
+    pub fn pick_range(&mut self, i: usize) {
+        if i >= self.layers.len() {
+            return;
+        }
+        let (lo, hi) = (i.min(self.active), i.max(self.active));
+        self.picked = (lo..=hi).filter(|&k| k == i || k == self.active || !self.folded_away(k)).map(|k| self.layers[k].id).collect();
+        self.active = i;
+        if self.picked.len() < 2 {
+            self.picked.clear();
+        }
+    }
+
+    /// Put the picked layers into a new group, in their order, where the topmost of them was.
+    pub fn group_picked(&mut self) {
+        let picks = self.picks();
+        if picks.len() < 2 {
+            self.group_active();
+            return;
+        }
+        let ids: Vec<u64> = picks.iter().map(|&i| self.layers[i].id).collect();
+        let top = *picks.last().expect("two picks");
+        let mut g = Layer::group(format!("Group {}", self.layers.iter().filter(|l| l.is_group).count() + 1));
+        g.parent = self.layers[top].parent;
+        let gid = g.id;
+        self.layers.insert(top + 1, g);
+        // bottom one first: each next one lands above the last, keeping their order
+        for id in ids {
+            let (Some(i), Some(h)) = (self.index_of(id), self.index_of(gid)) else { continue };
+            self.move_to(i, h, DropPlace::Into);
+        }
+        self.active = self.index_of(gid).expect("new group");
+        self.picked.clear();
+    }
+
+    /// Delete every picked layer. Refuses (changing nothing) if only groups would be left.
+    pub fn delete_picked(&mut self) -> bool {
+        let picks = self.picks();
+        if picks.len() < 2 {
+            return self.delete_layer();
+        }
+        let gone: std::collections::HashSet<usize> = picks.iter().flat_map(|&i| self.block(i)).collect();
+        if (0..self.layers.len()).all(|i| gone.contains(&i) || self.layers[i].is_group) {
+            return false;
+        }
+        let low = *picks.first().expect("picks");
+        let mut k = 0;
+        self.layers.retain(|_| {
+            k += 1;
+            !gone.contains(&(k - 1))
+        });
+        self.picked.clear();
+        self.active = low.saturating_sub(1).min(self.layers.len() - 1);
+        true
+    }
+
+    /// Drag and drop several picked layers at once; they keep their order.
+    pub fn move_picked_to(&mut self, target: usize, place: DropPlace) -> bool {
+        let picks = self.picks();
+        if picks.len() < 2 {
+            return self.move_to(self.active, target, place);
+        }
+        if picks.iter().any(|&p| self.block(p).contains(&target)) || target >= self.layers.len() {
+            return false;
+        }
+        let ids: Vec<u64> = picks.iter().map(|&i| self.layers[i].id).collect();
+        let mut anchor = self.layers[target].id;
+        let mut place = place;
+        // top one first, each next one going just below the one before
+        for &id in ids.iter().rev() {
+            let (Some(i), Some(t)) = (self.index_of(id), self.index_of(anchor)) else { return false };
+            if !self.move_to(i, t, place) {
+                return false;
+            }
+            anchor = id;
+            place = DropPlace::Below;
+        }
+        self.picked = ids;
+        self.active = self.index_of(anchor).expect("moved");
+        let top = *self.picked.last().expect("ids");
+        self.active = self.index_of(top).unwrap_or(self.active);
         true
     }
 
@@ -1059,6 +1200,54 @@ mod tests {
     }
 
     #[test]
+    fn picking_several_layers() {
+        let mut d = Document::new(4, 4, [0, 0, 0, 255]).unwrap();
+        for _ in 0..4 {
+            d.new_empty_layer(); // Background, Layer 2..5
+        }
+        let name = |d: &Document| d.layers.iter().map(|l| if l.is_group { format!("[{}]", l.name) } else { l.name.clone() }).collect::<Vec<_>>().join(",");
+        d.pick_only(1);
+        d.toggle_pick(3);
+        assert_eq!(d.picks(), vec![1, 3]);
+        assert!(d.is_picked(1) && d.is_picked(3) && !d.is_picked(2));
+        // picking another way (e.g. a new layer becoming active) ends the multi-pick
+        d.active = 2;
+        assert_eq!(d.picks(), vec![2]);
+        d.active = 3;
+        assert_eq!(d.picks(), vec![1, 3], "coming back to a picked layer keeps the set");
+        // Ctrl-click the active one again takes it out
+        d.toggle_pick(3);
+        assert_eq!(d.picks(), vec![1]);
+        // range
+        d.pick_only(1);
+        d.pick_range(3);
+        assert_eq!(d.picks(), vec![1, 2, 3]);
+        // group them: they keep their order, and the group sits where the top one was
+        d.group_picked();
+        assert_eq!(name(&d), "Background,Layer 2,Layer 3,Layer 4,[Group 1],Layer 5");
+        d.groups_ok().unwrap();
+        // picks inside a picked group go along with it
+        let g = d.active;
+        d.toggle_pick(2);
+        d.toggle_pick(5);
+        assert_eq!(d.picks(), vec![4, 5], "the layer inside the group isn't picked on its own: {:?}", d.picks());
+        // drag both below the background: order kept
+        assert!(d.move_picked_to(0, DropPlace::Below));
+        assert_eq!(name(&d), "Layer 2,Layer 3,Layer 4,[Group 1],Layer 5,Background");
+        d.groups_ok().unwrap();
+        let _ = g;
+        // delete both; the background stays
+        assert!(d.delete_picked());
+        assert_eq!(name(&d), "Background");
+        // deleting everything is refused
+        d.new_empty_layer();
+        d.pick_only(0);
+        d.toggle_pick(1);
+        assert!(!d.delete_picked());
+        assert_eq!(d.layers.len(), 2);
+    }
+
+    #[test]
     fn random_layer_operations_keep_groups_in_shape() {
         let mut seed = 12345u64;
         let mut rnd = |n: usize| {
@@ -1069,7 +1258,7 @@ mod tests {
             let mut d = Document::new(4, 4, [0, 0, 0, 255]).unwrap();
             for step in 0..120 {
                 d.active = rnd(d.layers.len());
-                let op = rnd(14);
+                let op = rnd(20);
                 match op {
                     0 => d.new_empty_layer(),
                     1 => d.new_group(),
@@ -1103,6 +1292,33 @@ mod tests {
                         if moved {
                             assert!(d.layers[d.active].id != 0);
                         }
+                    }
+                    14 | 15 => {
+                        // pick a few layers (the random active layer above sometimes drops the set)
+                        let i = rnd(d.layers.len());
+                        if op == 14 { d.toggle_pick(i) } else { d.pick_range(i) }
+                        let picks = d.picks();
+                        assert!(picks.contains(&d.active) || picks.iter().any(|&p| d.block(p).contains(&d.active)), "step {step}: active not among picks");
+                    }
+                    16 => {
+                        let n = d.picks().len();
+                        let before: Vec<u64> = d.picks().iter().map(|&i| d.layers[i].id).collect();
+                        d.group_picked();
+                        if n > 1 {
+                            let g = d.layers[d.active].id;
+                            let inside: Vec<u64> = d.layers.iter().filter(|l| l.parent == Some(g)).map(|l| l.id).collect();
+                            assert_eq!(inside, before, "step {step}: grouped layers lost their order");
+                        }
+                    }
+                    17 => {
+                        d.delete_picked();
+                    }
+                    18 => {
+                        let t = rnd(d.layers.len());
+                        let place = [DropPlace::Above, DropPlace::Below, DropPlace::Into][rnd(3)];
+                        let n = d.layers.len();
+                        d.move_picked_to(t, place);
+                        assert_eq!(d.layers.len(), n);
                     }
                     _ => {
                         let a = d.active;

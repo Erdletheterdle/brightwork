@@ -360,7 +360,7 @@ fn layer_menu(app: &mut App, ui: &mut egui::Ui) {
             d.duplicate_layer();
             true
         }),
-        ("Delete layer", |d| d.delete_layer()),
+        ("Delete layer", |d| d.delete_picked()),
         ("Merge down", |d| d.merge_down()),
         ("Move up", |d| d.move_layer(true)),
         ("Move down", |d| d.move_layer(false)),
@@ -393,9 +393,10 @@ fn layer_menu(app: &mut App, ui: &mut egui::Ui) {
             Ok(true)
         });
     }
-    if ui.button("Group layer (Ctrl+G)").clicked() {
+    let several = app.tab().map_or(1, |t| t.doc.picks().len());
+    if ui.button(if several > 1 { format!("Group {several} layers (Ctrl+G)") } else { "Group layer (Ctrl+G)".into() }).clicked() {
         app.edit("Group", |d| {
-            d.group_active();
+            d.group_picked();
             Ok(true)
         });
     }
@@ -805,9 +806,11 @@ fn tool_options(app: &mut App, ui: &mut egui::Ui) {
         Tool::Move => {
             // (on a phone the row only has room for the buttons)
             if !app.compact {
-                ui.label("Drag to move the active layer.");
+                let several = app.tab().is_some_and(|t| t.doc.picks().len() > 1);
+                let has_sel = app.tab().is_some_and(|t| t.doc.selection.is_some());
+                ui.label(if several { "Drag to move the picked layers." } else { "Drag to move the active layer." });
                 ui.separator();
-                ui.label("Line up with the canvas (or selection):");
+                ui.label(if has_sel { "Line up with the selection:" } else if several { "Line them up with each other:" } else { "Line up with the canvas:" });
             }
             align_buttons(app, ui);
         }
@@ -1067,6 +1070,8 @@ pub fn right_panel(app: &mut App, ui: &mut egui::Ui) {
 
 fn layers(app: &mut App, ui: &mut egui::Ui) {
     let touch = app.touch_mode;
+    let pick_many = app.pick_many;
+    let mods = ui.input(|i| i.modifiers);
     let Some(tab) = app.tabs.get_mut(app.current) else { return };
     let row_h = if touch { 48.0 } else { 26.0 };
     let mut action: Option<Box<dyn FnOnce(&mut Tab)>> = None;
@@ -1079,7 +1084,7 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
             continue;
         }
         let depth = tab.doc.depth(i);
-        let active = i == tab.doc.active;
+        let active = tab.doc.is_picked(i);
         let layer = &tab.doc.layers[i];
         let (is_group, collapsed) = (layer.is_group, layer.collapsed);
         let (visible, locked, name, has_mask, is_adj, clip, fx) = (layer.visible, layer.locked, layer.name.clone(), layer.mask.is_some(), layer.is_adjustment(), layer.clip, layer.has_effects());
@@ -1125,10 +1130,17 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
             let grip_w = if touch { 34.0 } else { 18.0 };
             let resp = ui.add(egui::Button::selectable(active, label).right_text("").min_size(vec2((ui.available_width() - grip_w - ui.spacing().item_spacing.x).max(40.0), row_h)));
             if resp.clicked() {
-                tab.doc.active = i;
+                // Ctrl-click picks several, Shift-click a run of them (on touch: the pick-several switch)
+                if mods.command || (pick_many && !mods.shift) {
+                    tab.doc.toggle_pick(i);
+                } else if mods.shift {
+                    tab.doc.pick_range(i);
+                } else {
+                    tab.doc.pick_only(i);
+                }
             }
             if resp.double_clicked() || resp.long_touched() {
-                tab.doc.active = i;
+                tab.doc.pick_only(i);
                 app.dialog = Some(Dialog::RenameLayer(tab.doc.layers[i].name.clone()));
             }
             // drag handle (dots): drag the layer up or down, into or out of a group
@@ -1158,7 +1170,10 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
             })
         });
         let accent = ui.visuals().selection.stroke.color;
-        if let Some((t, r, place)) = target.filter(|&(t, _, _)| !tab.doc.block(src).contains(&t)) {
+        // dragging one of several picked layers takes them all; dragging another picks just it
+        let all = tab.doc.is_picked(src) && tab.doc.picks().len() > 1;
+        let moving: Vec<usize> = if all { tab.doc.picks() } else { vec![src] };
+        if let Some((t, r, place)) = target.filter(|&(t, _, _)| !moving.iter().any(|&m| tab.doc.block(m).contains(&t))) {
             let p = ui.painter();
             match place {
                 DropPlace::Into => {
@@ -1174,8 +1189,14 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
             if ui.input(|i| i.pointer.any_released()) {
                 action = Some(Box::new(move |tb: &mut Tab| {
                     let before = tb.doc.clone();
-                    if tb.doc.move_to(src, t, place) {
-                        tb.commit("Move layer", before);
+                    let moved = if all {
+                        tb.doc.move_picked_to(t, place)
+                    } else {
+                        tb.doc.pick_only(src);
+                        tb.doc.move_to(src, t, place)
+                    };
+                    if moved {
+                        tb.commit(if all { "Move layers" } else { "Move layer" }, before);
                     }
                 }));
             }
@@ -1261,7 +1282,7 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal_wrapped(|ui| {
         let buttons: [(&str, &str, fn(&mut Document) -> bool); 7] = [
             ("▤", "Put in a new group (Ctrl+G)", |d| {
-                d.group_active();
+                d.group_picked();
                 true
             }),
             ("＋", "New layer", |d| {
@@ -1275,7 +1296,7 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
             ("⬆", "Move layer up", |d| d.move_layer(true)),
             ("⬇", "Move layer down", |d| d.move_layer(false)),
             ("⤓", "Merge down (a group: merge it into one layer)", |d| d.merge_down()),
-            ("🗑", "Delete layer", |d| d.delete_layer()),
+            ("🗑", "Delete layer", |d| d.delete_picked()),
         ];
         ui.menu_button("◐", |ui| {
             ui.label(RichText::new("New adjustment layer").strong());
@@ -1290,7 +1311,15 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
                 app.edit(label, |d| Ok(f(d)));
             }
         }
+        let on = app.pick_many;
+        if ui.add(egui::Button::new("✔").selected(on).min_size(vec2(row_h, row_h))).on_hover_text("Pick several layers: tap rows to add or remove them (with a keyboard: Ctrl-click, Shift-click)").clicked() {
+            app.pick_many = !on;
+        }
     });
+    let several = app.tab().map_or(1, |t| t.doc.picks().len());
+    if several > 1 {
+        ui.label(RichText::new(format!("{several} layers picked: move, line up, space out, group or delete them together")).weak());
+    }
     if let Some(a) = new_adj {
         app.add_adjustment_layer(a);
     }
