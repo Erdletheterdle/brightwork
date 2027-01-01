@@ -36,3 +36,7 @@ cargo test -p brightwork-core
 ```
 
 Use `brightwork --selftest report.txt` to run the engine checks without opening a window.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).

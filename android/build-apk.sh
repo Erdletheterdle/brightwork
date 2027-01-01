@@ -25,10 +25,17 @@ python3 -I tools/make_icon.py "$OUT/res/mipmap-xxxhdpi/ic_launcher.png" 192
 
 # A local signing key (kept out of git). Android needs the same key for every update.
 KS="${BRIGHTWORK_KEYSTORE:-$HOME/.android/brightwork.keystore}"
+# the keystore's password lives next to it, never in this repo (BRIGHTWORK_KS_PASS overrides)
+PASS_FILE="$KS.pass"
 if [ ! -f "$KS" ]; then
     mkdir -p "$(dirname "$KS")"
-    "$JAVA_HOME/bin/keytool" -genkeypair -keystore "$KS" -storepass brightwork -keypass brightwork -alias brightwork \
+    (umask 077; openssl rand -hex 24 | tr -d '\n' > "$PASS_FILE")
+fi
+KS_PASS="${BRIGHTWORK_KS_PASS:-$(cat "$PASS_FILE")}"
+if [ ! -f "$KS" ]; then
+    "$JAVA_HOME/bin/keytool" -genkeypair -keystore "$KS" -storepass "$KS_PASS" -keypass "$KS_PASS" -alias brightwork \
         -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Brightwork" >/dev/null
 fi
-"$BT/apksigner" sign --ks "$KS" --ks-pass pass:brightwork --ks-key-alias brightwork --out "$OUT/Brightwork.apk" "$OUT/aligned.apk"
+export KS_PASS
+"$BT/apksigner" sign --ks "$KS" --ks-pass env:KS_PASS --ks-key-alias brightwork --out "$OUT/Brightwork.apk" "$OUT/aligned.apk"
 ls -la "$OUT/Brightwork.apk"
