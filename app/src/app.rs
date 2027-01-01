@@ -353,11 +353,13 @@ impl App {
 
     /// Refuse pixel edits on adjustment layers (they have no pixels), with a hint.
     pub fn no_pixels(&mut self) -> bool {
-        let adj = self.tab().is_some_and(|t| t.doc.active_layer().is_adjustment());
+        let (adj, group) = self.tab().map_or((false, false), |t| (t.doc.active_layer().is_adjustment(), t.doc.active_layer().is_group));
         if adj {
             self.error("This is an adjustment layer: it has no pixels. Pick a normal layer, or paint on its mask to limit where it applies.");
+        } else if group {
+            self.error("This is a group: pick one of the layers inside it to paint or edit.");
         }
-        adj
+        adj || group
     }
 
     /// The active layer can't take a pixel edit (locked, or an adjustment layer). Says why.
@@ -794,6 +796,14 @@ impl App {
             self.paste(true);
         } else if pressed(cmd, Key::V) {
             self.paste(false);
+        }
+        if pressed(shift_cmd, Key::G) {
+            self.edit("Ungroup", |d| Ok(d.ungroup()));
+        } else if pressed(cmd, Key::G) {
+            self.edit("Group", |d| {
+                d.group_active();
+                Ok(true)
+            });
         }
         if pressed(cmd, Key::J) {
             self.edit("Duplicate layer", |d| {

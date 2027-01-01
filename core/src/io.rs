@@ -259,6 +259,13 @@ struct ProjectLayer {
     vector: Option<crate::vector::VectorLayer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     text: Option<crate::text::TextLayer>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    group: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    collapsed: bool,
+    /// Index (in this file's layer list) of the group this layer is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -307,6 +314,9 @@ pub fn save_project(doc: &Document, path: &Path) -> Result<(), IoError> {
                 effects: l.effects.clone(),
                 vector: l.vector.clone(),
                 text: l.text.clone(),
+                group: l.is_group,
+                collapsed: l.collapsed,
+                parent: l.parent.and_then(|pid| doc.layers.iter().position(|x| x.id == pid)),
             })
             .collect(),
         has_selection: doc.selection.is_some(),
@@ -316,7 +326,7 @@ pub fn save_project(doc: &Document, path: &Path) -> Result<(), IoError> {
     let layers: Vec<(Option<Vec<u8>>, Option<Vec<u8>>)> = doc
         .layers
         .par_iter()
-        .map(|l| Ok((if l.is_adjustment() { None } else { Some(png_bytes(&l.pixels)?) }, l.mask.as_ref().map(|m| gray_png_bytes(m)).transpose()?)))
+        .map(|l| Ok((if l.no_pixels() { None } else { Some(png_bytes(&l.pixels)?) }, l.mask.as_ref().map(|m| gray_png_bytes(m)).transpose()?)))
         .collect::<Result<_, IoError>>()?;
     let selection = doc.selection.as_ref().map(|s| gray_png_bytes(s)).transpose()?;
     write_atomically(path, |w| {
@@ -378,6 +388,11 @@ pub fn open_project(path: &Path) -> Result<Document, IoError> {
                 }
                 Layer::adjustment(pl.name.clone(), adj.clone())
             }
+            None if pl.group => {
+                let mut g = Layer::group(pl.name.clone());
+                g.collapsed = pl.collapsed;
+                g
+            }
             None => {
                 let px = decode_bytes(&read_entry(&mut zip, &format!("layers/{i}.png"))?)?;
                 size_ok(px.width(), px.height(), &format!("layer {}", i + 1))?;
@@ -402,6 +417,11 @@ pub fn open_project(path: &Path) -> Result<Document, IoError> {
             layer.mask = Some(Arc::new(m));
         }
         layers.push(layer);
+    }
+    // groups: saved as list positions, restored to the new layer identities
+    let ids: Vec<u64> = layers.iter().map(|l| l.id).collect();
+    for (l, pl) in layers.iter_mut().zip(&meta.layers) {
+        l.parent = pl.parent.and_then(|p| ids.get(p).copied()).filter(|&id| id != l.id);
     }
     let selection = if meta.has_selection {
         let s = image::load_from_memory(&read_entry(&mut zip, "selection.png")?).map_err(|e| err("The selection is damaged", e))?.into_luma8();
@@ -433,6 +453,24 @@ mod tests {
         assert!(doc.layers.iter().all(|l| !l.is_adjustment() && !l.clip));
         let expected = image::open(dir.join("v1-composite.png")).unwrap().into_rgba8();
         assert_eq!(doc.composite(), expected);
+    }
+
+    #[test]
+    fn groups_round_trip_in_projects() {
+        let dir = std::env::temp_dir().join(format!("bw-grp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut doc = Document::new(8, 8, [255, 255, 255, 255]).unwrap();
+        doc.new_empty_layer();
+        doc.group_active();
+        doc.layers[2].opacity = 0.5;
+        doc.layers[2].collapsed = true;
+        let p = dir.join("g.bwork");
+        save_project(&doc, &p).unwrap();
+        let back = open(&p).unwrap();
+        assert!(back.layers[2].is_group && back.layers[2].collapsed);
+        assert_eq!(back.layers[1].parent, Some(back.layers[2].id));
+        assert_eq!(back.layers[0].parent, None);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

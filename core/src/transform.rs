@@ -76,7 +76,7 @@ pub fn resize(doc: &mut Document, w: u32, h: u32, how: Resample) -> Result<(), D
     let (sx, sy) = (w as f32 / doc.width as f32, h as f32 / doc.height as f32);
     for l in &mut doc.layers {
         if l.map_text(|(x, y)| (x * sx, y * sy), ((sx - sy).abs() < 0.01 * sx.max(sy)).then_some(sx), w, h) || l.map_vector(|(x, y)| (x * sx, y * sy), (sx * sy).sqrt(), w, h) {
-        } else if !l.is_adjustment() {
+        } else if !l.no_pixels() {
             l.pixels = Arc::new(resize_rgba(&l.pixels, w, h, how));
         }
         if let Some(m) = &l.mask {
@@ -112,7 +112,7 @@ pub fn canvas_size(doc: &mut Document, w: u32, h: u32, anchor: Anchor, fill: [u8
     let (dx, dy) = (off(doc.width, w, anchor.0), off(doc.height, h, anchor.1));
     for (i, l) in doc.layers.iter_mut().enumerate() {
         if l.map_text(|(x, y)| (x + dx as f32, y + dy as f32), Some(1.0), w, h) || l.map_vector(|(x, y)| (x + dx as f32, y + dy as f32), 1.0, w, h) {
-        } else if !l.is_adjustment() {
+        } else if !l.no_pixels() {
             let bg = if i == 0 { fill } else { [0, 0, 0, 0] };
             let mut out = RgbaImage::from_pixel(w, h, Rgba(bg));
             imageops::replace(&mut out, l.pixels.as_ref(), dx, dy);
@@ -139,7 +139,7 @@ pub fn crop(doc: &mut Document, r: Rect) -> Result<(), DocError> {
     check_size(r.w, r.h)?;
     for l in &mut doc.layers {
         if l.map_text(|(x, y)| (x - r.x as f32, y - r.y as f32), Some(1.0), r.w, r.h) || l.map_vector(|(x, y)| (x - r.x as f32, y - r.y as f32), 1.0, r.w, r.h) {
-        } else if !l.is_adjustment() {
+        } else if !l.no_pixels() {
             l.pixels = Arc::new(imageops::crop_imm(l.pixels.as_ref(), r.x, r.y, r.w, r.h).to_image());
         }
         if let Some(m) = &l.mask {
@@ -188,7 +188,7 @@ pub fn turn(doc: &mut Document, t: Turn) {
     for l in &mut doc.layers {
         l.map_text(|p| p, None, nw, nh); // turned text becomes pixels
         if l.map_vector(turn_point(t, w0, h0), 1.0, nw, nh) {
-        } else if !l.is_adjustment() {
+        } else if !l.no_pixels() {
             l.pixels = Arc::new(turn_buf(l.pixels.as_ref(), t));
         }
         if let Some(m) = &l.mask {
@@ -205,7 +205,7 @@ pub fn turn(doc: &mut Document, t: Turn) {
 pub fn turn_layer(doc: &mut Document, t: Turn) {
     let (w, h) = (doc.width, doc.height);
     let l = doc.active_layer_mut();
-    if l.is_adjustment() {
+    if l.no_pixels() {
         return;
     }
     l.map_text(|p| p, None, w, h);
@@ -292,7 +292,7 @@ pub fn rotate(doc: &mut Document, degrees: f32, expand: bool, fill: [u8; 4]) -> 
     for (i, l) in doc.layers.iter_mut().enumerate() {
         l.map_text(|p| p, None, w, h);
         if l.map_vector(|(x, y)| (c * (x - scx) - s * (y - scy) + dcx, s * (x - scx) + c * (y - scy) + dcy), 1.0, w, h) {
-        } else if !l.is_adjustment() {
+        } else if !l.no_pixels() {
             l.pixels = Arc::new(rotate_rgba(&l.pixels, degrees, w, h, (i == 0).then_some(fill)));
         }
         l.mask = None;
@@ -304,10 +304,23 @@ pub fn rotate(doc: &mut Document, degrees: f32, expand: bool, fill: [u8; 4]) -> 
 }
 
 /// Move the active layer's pixels by (dx, dy); what moves off the canvas is lost.
+/// A group moves everything inside it.
 pub fn offset_layer(doc: &mut Document, dx: i64, dy: i64) {
+    let b = doc.block(doc.active);
+    let active = doc.active;
+    for i in b {
+        if !doc.layers[i].is_group {
+            doc.active = i;
+            offset_one(doc, dx, dy);
+        }
+    }
+    doc.active = active;
+}
+
+fn offset_one(doc: &mut Document, dx: i64, dy: i64) {
     let (w, h) = (doc.width, doc.height);
     let l = doc.active_layer_mut();
-    if l.is_adjustment() || l.map_text(|(x, y)| (x + dx as f32, y + dy as f32), Some(1.0), w, h) || l.map_vector(|(x, y)| (x + dx as f32, y + dy as f32), 1.0, w, h) {
+    if l.no_pixels() || l.map_text(|(x, y)| (x + dx as f32, y + dy as f32), Some(1.0), w, h) || l.map_vector(|(x, y)| (x + dx as f32, y + dy as f32), 1.0, w, h) {
         return;
     }
     let mut out = RgbaImage::new(w, h);
@@ -426,7 +439,7 @@ pub fn free_transform(doc: &mut Document, from: Rect, p: &Placement) {
     let (w, h) = (doc.width, doc.height);
     let sel = doc.selection.clone();
     let l = doc.active_layer_mut();
-    if l.is_adjustment() {
+    if l.no_pixels() {
         return;
     }
     // a whole vector layer transforms its shapes (stays sharp); with a selection it becomes pixels

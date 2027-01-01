@@ -230,6 +230,26 @@ fn checks(dir: &Path) -> Vec<(&'static str, Box<dyn FnOnce() -> Check>)> {
             ensure(shape.paths.len() >= 8, "text to shapes made too few outlines")?;
             Ok(format!("{} letter outlines, font {}", shape.paths.len(), font.map_or("built-in".into(), |p| p.display().to_string())))
         })),
+        ("layer groups", Box::new({
+            let dir = dir.to_path_buf();
+            move || {
+                let mut doc = Document::from_image(photo(120, 80), "p").map_err(|e| e.to_string())?;
+                doc.add_layer(Layer::filled("red", 120, 80, [255, 0, 0, 255]));
+                doc.group_active();
+                let g = doc.active;
+                doc.layers[g].visible = false;
+                ensure(doc.composite().get_pixel(5, 5) == doc.layers[0].pixels.get_pixel(5, 5), "hiding a group didn't hide its layers")?;
+                doc.layers[g].visible = true;
+                transform::offset_layer(&mut doc, 10, 0);
+                ensure(doc.layers[1].pixels.get_pixel(5, 5).0[3] == 0, "moving the group didn't move its layer")?;
+                let p = dir.join("selftest-groups.bwork");
+                io::save_project(&doc, &p).map_err(|e| e.to_string())?;
+                let back = io::open(&p).map_err(|e| e.to_string())?;
+                let _ = std::fs::remove_file(&p);
+                ensure(back.layers[2].is_group && back.layers[1].parent == Some(back.layers[2].id), "groups weren't kept in the project")?;
+                Ok("hide, move and save work".into())
+            }
+        })),
         ("select colour range", Box::new(|| {
             let img = photo(300, 200);
             let c = img.get_pixel(150, 100).0;

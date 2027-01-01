@@ -96,6 +96,10 @@ impl App {
                     "caf" => self.content_aware_fill(ctx),
                     "sheet" => self.sheet = true,
                     "menu" => self.menu_sheet = true,
+                    "group" => self.edit("Group", |d| {
+                        d.group_active();
+                        Ok(true)
+                    }),
                     "text" => {
                         let (w, h) = self.tabs.get(self.current).map_or((0.0, 0.0), |t| (t.doc.width as f32, t.doc.height as f32));
                         self.settings.text.size = h / 8.0;
@@ -172,10 +176,23 @@ impl App {
                     }
                     "colorrange" => self.open_color_range(),
                     "ok" => {
-                        if let Some(crate::dialogs::Dialog::AdjustLayer { before, label, .. }) = self.dialog.take() {
-                            if let Some(t) = self.tab_mut() {
-                                t.commit(label, before);
+                        match self.dialog.take() {
+                            Some(crate::dialogs::Dialog::AdjustLayer { before, label, .. }) => {
+                                if let Some(t) = self.tab_mut() {
+                                    t.commit(label, before);
+                                }
                             }
+                            Some(crate::dialogs::Dialog::Text { layer_id, data, before, label }) => {
+                                if let Some(t) = self.tab_mut() {
+                                    if let Some(l) = t.doc.layers.iter_mut().find(|l| l.id == layer_id) {
+                                        l.text = Some(data);
+                                        l.render_text();
+                                    }
+                                    t.refresh();
+                                    t.commit(label, before);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     "layer" => self.edit("New layer", |d| {

@@ -587,10 +587,11 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
                     return;
                 }
                 tab.interaction = Interaction::Moving { start: p, original: tab.doc.active_layer().pixels.clone(), offset: (0, 0), shown: (0, 0) };
+                // (a group moves everything inside when you let go; no live preview)
             }
             if let Interaction::Moving { start, original, offset, shown } = &mut tab.interaction {
                 *offset = ((p.x - start.x).round() as i64, (p.y - start.y).round() as i64);
-                if *offset != *shown {
+                if *offset != *shown && !tab.doc.active_layer().is_group {
                     *shown = *offset;
                     let mut out = RgbaImage::new(tab.doc.width, tab.doc.height);
                     image::imageops::replace(&mut out, original.as_ref(), offset.0, offset.1);
@@ -600,7 +601,11 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
             }
             if response.drag_stopped() {
                 if let Interaction::Moving { original, offset, .. } = std::mem::replace(&mut tab.interaction, Interaction::None) {
-                    if offset != (0, 0) {
+                    if offset != (0, 0) && tab.doc.active_layer().is_group {
+                        let before = tab.doc.clone();
+                        brightwork_core::transform::offset_layer(&mut tab.doc, offset.0, offset.1);
+                        tab.commit("Move group", before);
+                    } else if offset != (0, 0) {
                         let mut before = tab.doc.clone();
                         before.active_layer_mut().pixels = original;
                         // a text layer moves its words, a vector layer its shapes (both stay editable)

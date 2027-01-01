@@ -369,7 +369,23 @@ fn layer_menu(app: &mut App, ui: &mut egui::Ui) {
     if is_adj && ui.button("Edit adjustment…").clicked() {
         app.edit_adjustment_layer();
     }
-    if !is_adj && ui.button("Layer style… (shadow, glow, outline)").clicked() {
+    if ui.button("New group").clicked() {
+        app.edit("New group", |d| {
+            d.new_group();
+            Ok(true)
+        });
+    }
+    if ui.button("Group layer (Ctrl+G)").clicked() {
+        app.edit("Group", |d| {
+            d.group_active();
+            Ok(true)
+        });
+    }
+    let is_group = app.tab().is_some_and(|t| t.doc.active_layer().is_group);
+    if is_group && ui.button("Ungroup (Ctrl+Shift+G)").clicked() {
+        app.edit("Ungroup", |d| Ok(d.ungroup()));
+    }
+    if !is_adj && !is_group && ui.button("Layer style… (shadow, glow, outline)").clicked() {
         app.open_layer_style();
     }
     let is_text = app.tab().is_some_and(|t| t.doc.active_layer().text.is_some());
@@ -941,8 +957,13 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
     let row_h = if touch { 48.0 } else { 26.0 };
     let mut action: Option<Box<dyn FnOnce(&mut Tab)>> = None;
     for i in (0..tab.doc.layers.len()).rev() {
+        if tab.doc.folded_away(i) {
+            continue;
+        }
+        let depth = tab.doc.depth(i);
         let active = i == tab.doc.active;
         let layer = &tab.doc.layers[i];
+        let (is_group, collapsed) = (layer.is_group, layer.collapsed);
         let (visible, locked, name, has_mask, is_adj, clip, fx) = (layer.visible, layer.locked, layer.name.clone(), layer.mask.is_some(), layer.is_adjustment(), layer.clip, layer.has_effects());
         let is_vec = layer.vector.is_some();
         let is_text = layer.text.is_some();
@@ -962,14 +983,34 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
                     t.commit(if locked { "Unlock layer" } else { "Lock layer" }, before);
                 }));
             }
+            if depth > 0 {
+                // indent, with a guide line showing which group it's in
+                let step = if touch { 22.0 } else { 16.0 };
+                let (r, _) = ui.allocate_exact_size(vec2(depth as f32 * step, row_h), Sense::hover());
+                ui.painter().vline(r.right() - step * 0.5, r.y_range(), egui::Stroke::new(1.5, ui.visuals().weak_text_color()));
+            }
+            if is_group {
+                // fold arrow: drawn so it's a big enough target
+                let (r, resp) = ui.allocate_exact_size(vec2(row_h * 0.7, row_h), Sense::click());
+                // a drawn triangle: ▸ folded, ▾ open
+                let c = r.center();
+                let k = row_h * 0.16;
+                let pts = if collapsed { vec![c + vec2(-k * 0.7, -k), c + vec2(k, 0.0), c + vec2(-k * 0.7, k)] } else { vec![c + vec2(-k, -k * 0.7), c + vec2(k, -k * 0.7), c + vec2(0.0, k)] };
+                ui.painter().add(egui::Shape::convex_polygon(pts, ui.visuals().text_color(), egui::Stroke::NONE));
+                if resp.on_hover_text(if collapsed { "Open the group" } else { "Fold the group" }).clicked() {
+                    tab.doc.layers[i].collapsed = !collapsed;
+                }
+            }
+            let name = if is_group { format!("▤ {name}") } else { name };
             let label = format!("{}{}{name}{}", if clip { "↳ " } else { "" }, if is_adj { "◐ " } else if is_vec { "◇ " } else if is_text { "T  " } else { "" }, if has_mask && !is_adj { "  ▣" } else { "" }) + if fx { "  fx" } else { "" };
-            let resp = ui.add_sized(vec2(ui.available_width(), row_h), egui::Button::selectable(active, label));
+            let label = if is_group { RichText::new(label).strong() } else { RichText::new(label) };
+            let resp = ui.add(egui::Button::selectable(active, label).right_text("").min_size(vec2(ui.available_width(), row_h)));
             if resp.clicked() {
                 tab.doc.active = i;
             }
             if resp.double_clicked() || resp.long_touched() {
                 tab.doc.active = i;
-                app.dialog = Some(Dialog::RenameLayer(name));
+                app.dialog = Some(Dialog::RenameLayer(tab.doc.layers[i].name.clone()));
             }
         });
     }
@@ -1040,7 +1081,11 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
     let (edit_adj, open_style) = edit_adj;
     let mut new_adj = None;
     ui.horizontal_wrapped(|ui| {
-        let buttons: [(&str, &str, fn(&mut Document) -> bool); 6] = [
+        let buttons: [(&str, &str, fn(&mut Document) -> bool); 7] = [
+            ("▤", "Put in a new group (Ctrl+G)", |d| {
+                d.group_active();
+                true
+            }),
             ("＋", "New layer", |d| {
                 d.new_empty_layer();
                 true
@@ -1051,7 +1096,7 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
             }),
             ("⬆", "Move layer up", |d| d.move_layer(true)),
             ("⬇", "Move layer down", |d| d.move_layer(false)),
-            ("⤓", "Merge down", |d| d.merge_down()),
+            ("⤓", "Merge down (a group: merge it into one layer)", |d| d.merge_down()),
             ("🗑", "Delete layer", |d| d.delete_layer()),
         ];
         ui.menu_button("◐", |ui| {

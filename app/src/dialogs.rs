@@ -115,9 +115,7 @@ impl App {
             self.dialog = Some(Dialog::Text { layer_id, data, before, label: "Edit text" });
             return;
         }
-        if self.layer_locked() {
-            return;
-        }
+        // new text is a new layer of its own, so a locked or pixel-less active layer doesn't matter
         let mut style = self.settings.text.clone();
         style.color = self.primary;
         let (font, font_name) = match &self.settings.font {
@@ -679,7 +677,28 @@ fn ok_cancel(ui: &mut egui::Ui, ok: &str, touch: bool) -> (bool, bool) {
     (r.0 || enter, r.1 || esc)
 }
 
+/// New text that never got words (its dialog was replaced or closed some other way): take the empty layer out again.
+fn drop_orphan_text(app: &mut App) {
+    let editing = match &app.dialog {
+        Some(Dialog::Text { layer_id, .. }) => Some(*layer_id),
+        _ => None,
+    };
+    for t in &mut app.tabs {
+        let n = t.doc.layers.len();
+        if n > 1 && t.doc.layers.iter().any(|l| Some(l.id) != editing && l.text.as_ref().is_some_and(|x| x.text.is_empty())) {
+            let active_id = t.doc.active_layer().id;
+            t.doc.layers.retain(|l| Some(l.id) == editing || !l.text.as_ref().is_some_and(|x| x.text.is_empty()));
+            if t.doc.layers.is_empty() {
+                continue; // (can't happen: n > 1 and only empty text goes)
+            }
+            t.doc.active = t.doc.layers.iter().position(|l| l.id == active_id).unwrap_or(t.doc.active.min(t.doc.layers.len() - 1));
+            t.refresh();
+        }
+    }
+}
+
 pub fn show(app: &mut App, ctx: &egui::Context) {
+    drop_orphan_text(app);
     // "Auto levels" from the menu: computed and applied in one go
     if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("auto-levels"))).is_some() {
         if let Some(t) = app.tab() {
@@ -1155,7 +1174,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             });
             let id = *layer_id;
             let mut remember = None;
-            if let Some(t) = app.tab_mut() {
+            // the tab holding this layer (even if another tab is showing now); gone (undone) = close
+            let Some(t) = app.tabs.iter_mut().find(|t| t.doc.layers.iter().any(|l| l.id == id)) else {
+                return;
+            };
+            {
                 if let Some(l) = t.doc.layers.iter_mut().find(|l| l.id == id) {
                     if l.text.as_ref() != Some(data) {
                         l.text = Some(data.clone());

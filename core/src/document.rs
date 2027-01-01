@@ -122,6 +122,13 @@ pub struct Layer {
     pub vector: Option<crate::vector::VectorLayer>,
     /// Editable text: the layer's pixels are drawn from this. Painting turns it into an ordinary layer.
     pub text: Option<crate::text::TextLayer>,
+    /// A group (folder) header: holds no pixels; its layers sit directly below it in the list.
+    /// Hiding it or lowering its opacity applies to everything inside.
+    pub is_group: bool,
+    /// Group folded shut in the Layers panel (display only).
+    pub collapsed: bool,
+    /// The group this layer is in (the group header's id).
+    pub parent: Option<u64>,
 }
 
 impl Layer {
@@ -141,7 +148,22 @@ impl Layer {
             effects: vec![],
             vector: None,
             text: None,
+            is_group: false,
+            collapsed: false,
+            parent: None,
         }
+    }
+
+    /// An empty group header.
+    pub fn group(name: impl Into<String>) -> Self {
+        let mut l = Layer::new(name, RgbaImage::new(1, 1));
+        l.is_group = true;
+        l
+    }
+
+    /// Adjustment layers and group headers have no pixels of their own.
+    pub fn no_pixels(&self) -> bool {
+        self.adjustment.is_some() || self.is_group
     }
 
     /// An editable text layer of the given canvas size.
@@ -358,17 +380,22 @@ impl Document {
         let (x0, rw) = (rect.x as usize, rect.w as usize);
         // a clipped layer's base is the nearest unclipped layer below it; if the base is hidden, the clipped layers are too
         let mut base_visible = true;
-        let mut layers: Vec<(&Layer, bool)> = vec![];
-        for l in &self.layers {
-            if !l.clip {
-                base_visible = l.visible && l.opacity > 0.0;
+        let mut layers: Vec<(&Layer, bool, f32)> = vec![];
+        for (i, l) in self.layers.iter().enumerate() {
+            if l.is_group {
+                continue;
             }
-            if l.visible && l.opacity > 0.0 && (!l.clip || base_visible) {
-                layers.push((l, l.clip));
+            // groups pass their visibility and opacity down to what's inside
+            let (shown, opacity) = self.effective(i);
+            if !l.clip {
+                base_visible = shown && opacity > 0.0;
+            }
+            if shown && opacity > 0.0 && (!l.clip || base_visible) {
+                layers.push((l, l.clip, opacity));
             }
         }
         // layers with styles: render them for this area first (styles reach outside the pixels)
-        let styled: Vec<Option<(RgbaImage, Rect)>> = layers.iter().map(|(l, _)| l.has_effects().then(|| l.styled(rect))).collect();
+        let styled: Vec<Option<(RgbaImage, Rect)>> = layers.iter().map(|(l, _, _)| l.has_effects().then(|| l.styled(rect))).collect();
         out.as_mut()
             .par_chunks_mut(w * 4)
             .enumerate()
@@ -379,10 +406,10 @@ impl Document {
                 // coverage of the current clipping base at each pixel (0..1)
                 let mut base = vec![1.0f32; rw];
                 let mut seg = RgbaImage::new(rw as u32, 1);
-                for (li, (layer, clipped)) in layers.iter().enumerate() {
+                for (li, (layer, clipped, opacity)) in layers.iter().enumerate() {
                     let mask = layer.mask.as_ref().filter(|_| layer.mask_enabled).map(|m| &m.as_raw()[y * w..(y + 1) * w]);
                     let weight = |x: usize, base: &[f32]| {
-                        let mut o = layer.opacity;
+                        let mut o = *opacity;
                         if let Some(m) = mask {
                             o *= m[x0 + x] as f32 / 255.0;
                         }
@@ -435,10 +462,152 @@ impl Document {
             });
     }
 
-    pub fn add_layer(&mut self, layer: Layer) {
+    fn index_of(&self, id: u64) -> Option<usize> {
+        self.layers.iter().position(|l| l.id == id)
+    }
+
+    /// Is layer `i` inside group `gid` (at any depth)?
+    pub fn is_inside(&self, i: usize, gid: u64) -> bool {
+        let mut p = self.layers[i].parent;
+        let mut guard = 0;
+        while let Some(id) = p {
+            if id == gid {
+                return true;
+            }
+            p = self.index_of(id).and_then(|j| self.layers[j].parent);
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+        }
+        false
+    }
+
+    /// How deep layer `i` is nested (0 = top level).
+    pub fn depth(&self, i: usize) -> usize {
+        let mut d = 0;
+        let mut p = self.layers[i].parent;
+        while let Some(id) = p {
+            d += 1;
+            p = self.index_of(id).and_then(|j| self.layers[j].parent);
+            if d > 64 {
+                break;
+            }
+        }
+        d
+    }
+
+    /// Shown at all, and the opacity after every enclosing group's opacity.
+    pub fn effective(&self, i: usize) -> (bool, f32) {
+        let l = &self.layers[i];
+        let (mut shown, mut o) = (l.visible, l.opacity);
+        let mut p = l.parent;
+        let mut guard = 0;
+        while let Some(id) = p {
+            let Some(j) = self.index_of(id) else { break };
+            shown &= self.layers[j].visible;
+            o *= self.layers[j].opacity;
+            p = self.layers[j].parent;
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+        }
+        (shown, o)
+    }
+
+    /// The layers a layer stands for: itself, plus everything inside if it's a group (they sit directly below it).
+    pub fn block(&self, i: usize) -> std::ops::RangeInclusive<usize> {
+        let l = &self.layers[i];
+        if !l.is_group {
+            return i..=i;
+        }
+        let mut start = i;
+        while start > 0 && self.is_inside(start - 1, l.id) {
+            start -= 1;
+        }
+        start..=i
+    }
+
+    /// Is layer `i` hidden in the Layers panel because a group around it is collapsed?
+    pub fn folded_away(&self, i: usize) -> bool {
+        let mut p = self.layers[i].parent;
+        let mut guard = 0;
+        while let Some(id) = p {
+            let Some(j) = self.index_of(id) else { break };
+            if self.layers[j].collapsed {
+                return true;
+            }
+            p = self.layers[j].parent;
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+        }
+        false
+    }
+
+    /// Move the layers in `block` so the block starts at `to` (an index in the list without the block).
+    fn move_block(&mut self, block: std::ops::RangeInclusive<usize>, to: usize) {
+        let items: Vec<Layer> = self.layers.drain(block.clone()).collect();
+        let n = items.len();
+        let to = to.min(self.layers.len());
+        for (k, l) in items.into_iter().enumerate() {
+            self.layers.insert(to + k, l);
+        }
+        self.active = to + n - 1;
+    }
+
+    pub fn add_layer(&mut self, mut layer: Layer) {
         let at = (self.active + 1).min(self.layers.len());
+        // new layers join the active layer's group (or go into the active group, if it's open)
+        if let Some(a) = self.layers.get(self.active) {
+            layer.parent = if a.is_group && !a.collapsed && !layer.is_group { Some(a.id) } else { a.parent };
+            if a.is_group && !a.collapsed && !layer.is_group {
+                // just below the header, as the group's top layer
+                self.layers.insert(self.active, layer);
+                return;
+            }
+        }
         self.layers.insert(at, layer);
         self.active = at;
+    }
+
+    /// Put the active layer (or group) into a new group.
+    pub fn group_active(&mut self) {
+        let b = self.block(self.active);
+        let mut g = Layer::group(format!("Group {}", self.layers.iter().filter(|l| l.is_group).count() + 1));
+        g.parent = self.layers[*b.end()].parent;
+        let gid = g.id;
+        self.layers[*b.end()].parent = Some(gid);
+        self.layers.insert(*b.end() + 1, g);
+        self.active = *b.end() + 1;
+    }
+
+    /// A new empty group above the active layer.
+    pub fn new_group(&mut self) {
+        let b = self.block(self.active);
+        let mut g = Layer::group(format!("Group {}", self.layers.iter().filter(|l| l.is_group).count() + 1));
+        g.parent = self.layers[*b.end()].parent;
+        self.layers.insert(*b.end() + 1, g);
+        self.active = *b.end() + 1;
+    }
+
+    /// Dissolve the active group: its layers stay where they are, one level up.
+    pub fn ungroup(&mut self) -> bool {
+        let i = self.active;
+        if !self.layers[i].is_group {
+            return false;
+        }
+        let (gid, up) = (self.layers[i].id, self.layers[i].parent);
+        for l in &mut self.layers {
+            if l.parent == Some(gid) {
+                l.parent = up;
+            }
+        }
+        self.layers.remove(i);
+        self.active = i.saturating_sub(1).min(self.layers.len() - 1);
+        true
     }
 
     pub fn new_empty_layer(&mut self) {
@@ -447,40 +616,125 @@ impl Document {
     }
 
     pub fn duplicate_layer(&mut self) {
-        let copy = self.active_layer().duplicate();
-        self.add_layer(copy);
+        let b = self.block(self.active);
+        if b.start() == b.end() {
+            let copy = self.active_layer().duplicate();
+            let at = self.active + 1;
+            self.layers.insert(at, copy);
+            self.active = at;
+            return;
+        }
+        // a group: copy it and everything inside, with new identities, above the original
+        let mut map = std::collections::HashMap::new();
+        let mut copies: Vec<Layer> = self.layers[b.clone()].iter().map(|l| {
+            let c = Layer { id: NEXT_LAYER_ID.fetch_add(1, Ordering::Relaxed), ..l.clone() };
+            map.insert(l.id, c.id);
+            c
+        }).collect();
+        for c in &mut copies {
+            if let Some(p) = c.parent {
+                if let Some(&np) = map.get(&p) {
+                    c.parent = Some(np);
+                }
+            }
+        }
+        let head = copies.last_mut().expect("group header");
+        head.name = format!("{} copy", head.name);
+        let at = *b.end() + 1;
+        let n = copies.len();
+        for (k, c) in copies.into_iter().enumerate() {
+            self.layers.insert(at + k, c);
+        }
+        self.active = at + n - 1;
     }
 
     /// Delete the active layer; the last layer can't be deleted.
     pub fn delete_layer(&mut self) -> bool {
-        if self.layers.len() <= 1 {
+        let b = self.block(self.active);
+        if b.end() - b.start() + 1 >= self.layers.len() {
             return false;
         }
-        self.layers.remove(self.active);
+        self.layers.drain(b.clone());
+        self.active = *b.start();
         self.active = self.active.saturating_sub(1).min(self.layers.len() - 1);
         true
     }
 
     /// Move the active layer up (towards the top) or down.
+    /// Move the active layer (a group moves with everything inside) up or down one step.
+    /// Steps into an open group next to it, and out of its own group at the group's edge.
     pub fn move_layer(&mut self, up: bool) -> bool {
-        let i = self.active;
-        let j = if up { i + 1 } else { i.wrapping_sub(1) };
-        if j >= self.layers.len() {
-            return false;
+        let b = self.block(self.active);
+        let me = self.layers[*b.end()].parent;
+        if up {
+            let n = *b.end() + 1;
+            if n >= self.layers.len() {
+                return false;
+            }
+            if Some(self.layers[n].id) == me {
+                // top of our group: leave it, ending up just above the group
+                let up_parent = self.layers[n].parent;
+                let len = b.end() - b.start() + 1;
+                self.move_block(b.clone(), n + 1 - len);
+                self.layers[self.active].parent = up_parent;
+                return true;
+            }
+            // the sibling above us: a whole group (whose bottom layer is at n) or a layer
+            let mut r = n;
+            while self.layers[r].parent != me {
+                match self.layers[r].parent.and_then(|id| self.index_of(id)) {
+                    Some(p) => r = p,
+                    None => break,
+                }
+            }
+            if self.layers[r].is_group && !self.layers[r].collapsed {
+                // step into it, as its bottom layer (no move needed: we're right below it)
+                self.layers[*b.end()].parent = Some(self.layers[r].id);
+                return true;
+            }
+            let len = b.end() - b.start() + 1;
+            self.move_block(b.clone(), r + 1 - len);
+        } else {
+            if *b.start() == 0 {
+                return false;
+            }
+            let n = *b.start() - 1;
+            if let Some(pid) = me {
+                if !self.is_inside(n, pid) {
+                    // bottom of our group: step out below it (we're already at its edge)
+                    let gp = self.index_of(pid).and_then(|g| self.layers[g].parent);
+                    self.layers[*b.end()].parent = gp;
+                    return true;
+                }
+            }
+            // the sibling below: n is its top (a layer, or a group's header)
+            if self.layers[n].is_group && !self.layers[n].collapsed {
+                // step into it, as its top layer: swap with its header
+                let gid = self.layers[n].id;
+                self.move_block(b.clone(), n);
+                self.layers[self.active].parent = Some(gid);
+                return true;
+            }
+            let below = self.block(n);
+            self.move_block(b.clone(), *below.start());
         }
-        self.layers.swap(i, j);
-        self.active = j;
         true
     }
 
     /// Merge the active layer into the one below it.
     pub fn merge_down(&mut self) -> bool {
         let i = self.active;
-        if i == 0 || i >= self.layers.len() {
+        if i >= self.layers.len() {
+            return false;
+        }
+        if self.layers[i].is_group {
+            return self.merge_group();
+        }
+        if i == 0 {
             return false;
         }
         let top = self.layers[i].clone();
-        if self.layers[i - 1].is_adjustment() {
+        if self.layers[i - 1].no_pixels() || self.layers[i - 1].parent != top.parent {
             return false;
         }
         let below = &mut self.layers[i - 1];
@@ -524,6 +778,29 @@ impl Document {
         self.layers.remove(i);
         self.active = i - 1;
         // layers that were clipped to the merged layer now clip to the one it merged into
+        true
+    }
+
+    /// Flatten the active group into one layer (what it shows, with its opacity applied).
+    pub fn merge_group(&mut self) -> bool {
+        let b = self.block(self.active);
+        let head = self.layers[*b.end()].clone();
+        let mut part = self.clone();
+        // only the group, shown as if nothing else were there
+        part.layers = self.layers[b.clone()].to_vec();
+        for l in &mut part.layers {
+            if l.id == head.id {
+                l.parent = None;
+            }
+        }
+        let img = part.composite();
+        let mut merged = Layer::new(head.name.clone(), img);
+        merged.parent = head.parent;
+        merged.visible = head.visible;
+        // the composite already has the group's opacity; keep the header's visibility only
+        self.layers.drain(b.clone());
+        self.layers.insert(*b.start(), merged);
+        self.active = *b.start();
         true
     }
 
@@ -613,6 +890,56 @@ mod tests {
         // disabled styles do nothing
         d.layers[1].effects[0].enabled = false;
         assert_eq!(d.composite().get_pixel(23, 23).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn groups_pass_down_visibility_and_opacity_and_move_as_one() {
+        let mut d = Document::new(4, 4, [0, 0, 0, 255]).unwrap();
+        d.add_layer(Layer::filled("red", 4, 4, [255, 0, 0, 255]));
+        d.group_active(); // [bg, red, G]
+        assert!(d.layers[2].is_group && d.layers[1].parent == Some(d.layers[2].id));
+        assert_eq!(d.composite().get_pixel(0, 0).0, [255, 0, 0, 255]);
+        d.layers[2].opacity = 0.5;
+        let c = d.composite().get_pixel(0, 0).0;
+        assert!((c[0] as i32 - 128).abs() <= 1, "{c:?}");
+        d.layers[2].visible = false;
+        assert_eq!(d.composite().get_pixel(0, 0).0, [0, 0, 0, 255]);
+        d.layers[2].visible = true;
+        d.layers[2].opacity = 1.0;
+        // a layer on top, then move it down: it steps into the open group as its top layer
+        d.active = 2;
+        d.layers[2].collapsed = true; // (with the group open, a new layer would go inside it)
+        d.add_layer(Layer::filled("blue", 4, 4, [0, 0, 255, 255])); // [bg, red, G, blue]
+        d.layers[2].collapsed = false;
+        assert_eq!(d.layers[3].parent, None);
+        assert!(d.move_layer(false)); // into G: [bg, red, blue, G]
+        assert_eq!(d.layers[2].name, "blue");
+        assert_eq!(d.layers[2].parent, Some(d.layers[3].id));
+        assert!(d.move_layer(true)); // top of G: steps out above it
+        assert_eq!(d.layers[3].name, "blue");
+        assert_eq!(d.layers[3].parent, None);
+        // moving the group moves its layers too
+        d.active = 2;
+        d.layers[2].collapsed = true;
+        assert!(d.move_layer(true)); // [bg, blue, red, G]
+        assert_eq!(d.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Background", "blue", "red", "Group 1"]);
+        // duplicate and delete whole groups
+        d.duplicate_layer();
+        assert_eq!(d.layers.len(), 6);
+        assert_eq!(d.layers[4].parent, Some(d.layers[5].id));
+        assert!(d.delete_layer());
+        assert_eq!(d.layers.len(), 4);
+        // merging a group flattens it into one layer
+        d.active = 3;
+        assert!(d.merge_down());
+        assert_eq!(d.layers.len(), 3);
+        assert!(!d.layers[2].is_group);
+        assert_eq!(d.composite().get_pixel(0, 0).0, [255, 0, 0, 255]);
+        // ungroup keeps the layers
+        d.active = 2;
+        d.group_active();
+        assert!(d.ungroup());
+        assert!(d.layers.iter().all(|l| !l.is_group && l.parent.is_none()));
     }
 
     #[test]
