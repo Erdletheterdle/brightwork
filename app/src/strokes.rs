@@ -63,6 +63,9 @@ pub struct ActiveStroke {
     pub layer_id: u64,
     pub label: &'static str,
     mask: Option<MaskWork>,
+    /// Painting on a shape or text layer turns it into pixels: the whole document before, so
+    /// undo and cancel bring the shapes or words back (a pixel patch alone wouldn't).
+    editable_before: Option<Document>,
 }
 
 /// Grey working copy of a mask: white shows, black hides.
@@ -92,11 +95,12 @@ impl ActiveStroke {
             let mask = layer.mask.as_ref()?;
             let work = Arc::new(mask_to_rgba(mask));
             let painter = make(&work);
-            Some(ActiveStroke { painter, layer_id, label, mask: Some(MaskWork { work: (*work).clone(), before: tab.doc.clone() }) })
+            Some(ActiveStroke { painter, layer_id, label, mask: Some(MaskWork { work: (*work).clone(), before: tab.doc.clone() }), editable_before: None })
         } else {
             let pixels = layer.pixels.clone();
+            let editable_before = (layer.vector.is_some() || layer.text.is_some()).then(|| tab.doc.clone());
             let painter = make(&pixels);
-            Some(ActiveStroke { painter, layer_id, label, mask: None })
+            Some(ActiveStroke { painter, layer_id, label, mask: None, editable_before })
         }
     }
 
@@ -137,6 +141,10 @@ impl ActiveStroke {
         if dirty.is_empty() {
             return;
         }
+        if let Some(b) = self.editable_before {
+            tab.commit(self.label, b);
+            return;
+        }
         match self.mask {
             Some(m) => tab.history.record_state(self.label, m.before, &tab.doc),
             None => {
@@ -153,6 +161,13 @@ impl ActiveStroke {
     pub fn cancel(self, tab: &mut Tab) {
         let dirty = self.painter.dirty();
         if dirty.is_empty() {
+            return;
+        }
+        if let Some(b) = self.editable_before {
+            let active = tab.doc.active;
+            tab.doc = b;
+            tab.doc.active = active;
+            tab.display.invalidate_all();
             return;
         }
         match self.mask {

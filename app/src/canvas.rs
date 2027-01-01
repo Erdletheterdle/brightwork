@@ -489,7 +489,10 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
                 let before = tab.doc.clone();
                 let sel = tab.doc.selection.clone();
                 let r = paint::fill(tab.doc.active_layer_mut().pixels_mut(), &sample, p.x as u32, p.y as u32, color, 1.0, tol, contiguous, sel.as_deref());
-                if !r.is_empty() {
+                if !r.is_empty() && (before.active_layer().vector.is_some() || before.active_layer().text.is_some()) {
+                    // a shape or text layer: keep the whole state, so undo brings the shapes back
+                    tab.commit("Fill", before);
+                } else if !r.is_empty() {
                     let id = tab.doc.active_layer().id;
                     let old = crop_image(&before.active_layer().pixels, r);
                     let new = crop_image(&tab.doc.active_layer().pixels, r);
@@ -582,7 +585,8 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
         Tool::Move => {
             let tab = &mut app.tabs[idx];
             if response.drag_started() {
-                if tab.doc.active_layer().locked {
+                let b = tab.doc.block(tab.doc.active);
+                if tab.doc.locked_at(tab.doc.active) || b.clone().any(|i| tab.doc.layers[i].locked) {
                     app.layer_locked();
                     return;
                 }

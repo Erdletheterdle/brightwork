@@ -203,6 +203,20 @@ pub fn turn(doc: &mut Document, t: Turn) {
 
 /// Flip or rotate only the active layer (keeps the canvas size; for 90° turns the layer is re-centred).
 pub fn turn_layer(doc: &mut Document, t: Turn) {
+    // a group turns every layer inside it
+    let (b, active) = (doc.block(doc.active), doc.active);
+    if b.start() != b.end() {
+        for i in b {
+            doc.active = i;
+            turn_one(doc, t);
+        }
+        doc.active = active;
+        return;
+    }
+    turn_one(doc, t);
+}
+
+fn turn_one(doc: &mut Document, t: Turn) {
     let (w, h) = (doc.width, doc.height);
     let l = doc.active_layer_mut();
     if l.no_pixels() {

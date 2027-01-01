@@ -266,6 +266,18 @@ fn checks(dir: &Path) -> Vec<(&'static str, Box<dyn FnOnce() -> Check>)> {
                 let back = io::open(&p).map_err(|e| e.to_string())?;
                 let _ = std::fs::remove_file(&p);
                 ensure(back.layers[2].is_group && back.layers[1].parent == Some(back.layers[2].id), "groups weren't kept in the project")?;
+                back.groups_ok()?;
+                // a mixed bag of group operations keeps every layer inside its group
+                let mut d = back.clone();
+                d.new_empty_layer();
+                d.group_active();
+                d.move_layer(false);
+                d.duplicate_layer();
+                d.move_layer(true);
+                d.groups_ok()?;
+                d.active = d.layers.len() - 1;
+                d.merge_down();
+                d.groups_ok()?;
                 Ok("hide, move and save work".into())
             }
         })),

@@ -102,7 +102,7 @@ impl App {
         let Some(t) = self.tabs.get_mut(self.current) else { return };
         let hit = (0..t.doc.layers.len()).rev().find(|&i| {
             let l = &t.doc.layers[i];
-            l.visible && !l.locked && l.text.as_ref().is_some_and(|tx| {
+            t.doc.effective(i).0 && !t.doc.locked_at(i) && l.text.as_ref().is_some_and(|tx| {
                 let (bx, by, bw, bh) = tx.bounds();
                 x >= bx - 8.0 && x <= bx + bw + 8.0 && y >= by - 8.0 && y <= by + bh + 8.0
             })
@@ -118,6 +118,11 @@ impl App {
         // new text is a new layer of its own, so a locked or pixel-less active layer doesn't matter
         let mut style = self.settings.text.clone();
         style.color = self.primary;
+        if !self.text_sized {
+            // readable on this picture: about a fifteenth of its shorter side
+            let t = &self.tabs[self.current];
+            style.size = (t.doc.width.min(t.doc.height) as f32 / 15.0).round().clamp(12.0, 1000.0);
+        }
         let (font, font_name) = match &self.settings.font {
             Some((n, p)) => (Some(p.clone()), n.clone()),
             None => (None, "Built-in (Ubuntu Light)".to_string()),
@@ -158,20 +163,7 @@ impl App {
     /// Turn the active text layer into vector shapes (reshape the letters with the Pen tool).
     pub fn text_to_shapes(&mut self) {
         self.edit("Text to shapes", |d| {
-            let (w, h) = (d.width, d.height);
-            let l = d.active_layer_mut();
-            let Some(t) = l.text.take() else { return Ok(false) };
-            let shape = t.to_shape();
-            let mut v = Layer::vector(l.name.clone(), brightwork_core::vector::VectorLayer { shapes: vec![shape] }, w, h);
-            v.opacity = l.opacity;
-            v.blend = l.blend;
-            v.visible = l.visible;
-            v.effects = l.effects.clone();
-            v.mask = l.mask.clone();
-            v.mask_enabled = l.mask_enabled;
-            v.clip = l.clip;
-            *l = v;
-            Ok(true)
+            Ok(d.active_layer_mut().text_to_shapes())
         });
     }
 
@@ -1146,8 +1138,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             let mut cancel = false;
             side_window(if *label == "Text" { "Add text" } else { "Edit text" }, ctx, 440.0).show(ctx, |ui| {
                 let r = ui.add(egui::TextEdit::multiline(&mut data.text).desired_rows(3).desired_width(if compact() { f32::INFINITY } else { 380.0 }).hint_text("Type here"));
-                if data.text.is_empty() {
+                // the words get the keyboard as soon as the dialog opens
+                let fid = egui::Id::new(("text-focus", *layer_id));
+                if ui.data(|d| d.get_temp::<bool>(fid)).is_none() {
                     r.request_focus();
+                    ui.data_mut(|d| d.insert_temp(fid, true));
                 }
                 let st = &mut data.style;
                 egui::Grid::new("text").num_columns(2).show(ui, |ui| {
@@ -1216,7 +1211,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
             }
             // the next new text starts with these settings
+            if !keep {
+                ctx.data_mut(|d| d.remove::<bool>(egui::Id::new(("text-focus", id))));
+            }
             if let Some(d) = remember {
+                app.text_sized = true;
                 app.settings.text = d.style.clone();
                 app.settings.font = d.font.clone().map(|p| (d.font_name.clone(), p));
             }

@@ -161,6 +161,14 @@ impl Layer {
         l
     }
 
+    /// Turn editable text into vector shapes, on the same layer (its group, lock, mask and style stay).
+    pub fn text_to_shapes(&mut self) -> bool {
+        let Some(t) = self.text.take() else { return false };
+        self.vector = Some(crate::vector::VectorLayer { shapes: vec![t.to_shape()] });
+        self.render_vector();
+        true
+    }
+
     /// Adjustment layers and group headers have no pixels of their own.
     pub fn no_pixels(&self) -> bool {
         self.adjustment.is_some() || self.is_group
@@ -497,6 +505,53 @@ impl Document {
         d
     }
 
+    /// Locked itself, or inside a locked group.
+    pub fn locked_at(&self, i: usize) -> bool {
+        let mut p = Some(self.layers[i].id);
+        let mut guard = 0;
+        while let Some(id) = p {
+            let Some(j) = self.index_of(id) else { break };
+            if self.layers[j].locked {
+                return true;
+            }
+            p = self.layers[j].parent;
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+        }
+        false
+    }
+
+    /// Every layer's group exists, is a group, and the layer sits inside that group's block
+    /// (directly below the header, among its other layers). All group operations rely on this.
+    pub fn groups_ok(&self) -> Result<(), String> {
+        for (i, l) in self.layers.iter().enumerate() {
+            let Some(pid) = l.parent else { continue };
+            let Some(g) = self.index_of(pid) else { return Err(format!("layer {i} ({}) is in a group that doesn't exist", l.name)) };
+            if !self.layers[g].is_group {
+                return Err(format!("layer {i} ({}) is inside layer {g}, which isn't a group", l.name));
+            }
+            if i >= g || !self.block(g).contains(&i) {
+                return Err(format!("layer {i} ({}) is outside its group {g}", l.name));
+            }
+            if pid == l.id {
+                return Err(format!("layer {i} is its own group"));
+            }
+        }
+        // and nothing sits inside a group's block without belonging to it
+        for (g, l) in self.layers.iter().enumerate() {
+            if l.is_group {
+                for i in self.block(g) {
+                    if i != g && !self.is_inside(i, l.id) {
+                        return Err(format!("layer {i} sits in group {g}'s place without being in it"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Shown at all, and the opacity after every enclosing group's opacity.
     pub fn effective(&self, i: usize) -> (bool, f32) {
         let l = &self.layers[i];
@@ -651,7 +706,8 @@ impl Document {
     /// Delete the active layer; the last layer can't be deleted.
     pub fn delete_layer(&mut self) -> bool {
         let b = self.block(self.active);
-        if b.end() - b.start() + 1 >= self.layers.len() {
+        // something other than empty groups has to remain
+        if (0..self.layers.len()).all(|i| b.contains(&i) || self.layers[i].is_group) {
             return false;
         }
         self.layers.drain(b.clone());
@@ -837,18 +893,22 @@ impl Document {
         let b = self.block(self.active);
         let head = self.layers[*b.end()].clone();
         let mut part = self.clone();
-        // only the group, shown as if nothing else were there
+        // only the group, shown as if nothing else were there, and as if shown at full opacity
+        // (a hidden or faded group keeps its contents; the merged layer takes over those settings)
         part.layers = self.layers[b.clone()].to_vec();
         for l in &mut part.layers {
             if l.id == head.id {
                 l.parent = None;
+                l.visible = true;
+                l.opacity = 1.0;
             }
         }
         let img = part.composite();
         let mut merged = Layer::new(head.name.clone(), img);
         merged.parent = head.parent;
         merged.visible = head.visible;
-        // the composite already has the group's opacity; keep the header's visibility only
+        merged.opacity = head.opacity;
+        merged.locked = head.locked;
         self.layers.drain(b.clone());
         self.layers.insert(*b.start(), merged);
         self.active = *b.start();
@@ -941,6 +1001,95 @@ mod tests {
         // disabled styles do nothing
         d.layers[1].effects[0].enabled = false;
         assert_eq!(d.composite().get_pixel(23, 23).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn random_layer_operations_keep_groups_in_shape() {
+        let mut seed = 12345u64;
+        let mut rnd = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as usize) % n.max(1)
+        };
+        for _round in 0..40 {
+            let mut d = Document::new(4, 4, [0, 0, 0, 255]).unwrap();
+            for step in 0..120 {
+                d.active = rnd(d.layers.len());
+                let op = rnd(11);
+                match op {
+                    0 => d.new_empty_layer(),
+                    1 => d.new_group(),
+                    2 => d.group_active(),
+                    3 => {
+                        d.ungroup();
+                    }
+                    4 => {
+                        d.move_layer(true);
+                    }
+                    5 => {
+                        d.move_layer(false);
+                    }
+                    6 => d.duplicate_layer(),
+                    7 => {
+                        d.delete_layer();
+                    }
+                    8 => {
+                        d.merge_down();
+                    }
+                    9 => {
+                        let a = d.active;
+                        d.layers[a].collapsed = !d.layers[a].collapsed;
+                    }
+                    _ => {
+                        let a = d.active;
+                        d.layers[a].visible = !d.layers[a].visible;
+                    }
+                }
+                assert!(d.active < d.layers.len(), "step {step} op {op}: active out of range");
+                assert!(d.layers.iter().any(|l| !l.is_group), "step {step} op {op}: only groups left");
+                if let Err(e) = d.groups_ok() {
+                    panic!("step {step} op {op}: {e}\n{:?}", d.layers.iter().map(|l| (&l.name, l.is_group, l.parent)).collect::<Vec<_>>());
+                }
+                let _ = d.composite();
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_groups_merge_keep_contents_and_locks_reach_inside() {
+        let mut d = Document::new(4, 4, [0, 0, 0, 255]).unwrap();
+        d.add_layer(Layer::filled("red", 4, 4, [255, 0, 0, 255]));
+        d.group_active();
+        d.layers[2].visible = false;
+        d.layers[2].opacity = 0.5;
+        d.layers[2].locked = true;
+        assert!(d.locked_at(1) && !d.locked_at(0));
+        assert!(!d.effective(1).0);
+        d.active = 2;
+        assert!(d.merge_down());
+        let m = &d.layers[1];
+        assert_eq!(m.pixels.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert!(!m.visible && (m.opacity - 0.5).abs() < 1e-6 && m.locked);
+        // text turned into shapes stays in its group
+        let mut d = Document::new(40, 20, [0, 0, 0, 255]).unwrap();
+        let t = crate::text::TextLayer { text: "Hi".into(), font: None, font_name: "b".into(), style: Default::default(), x: 2.0, y: 2.0 };
+        d.add_layer(Layer::text("Hi", t, 40, 20));
+        d.group_active();
+        d.active = 1;
+        let id = d.layers[1].id;
+        assert!(d.active_layer_mut().text_to_shapes());
+        assert!(d.layers[1].vector.is_some() && d.layers[1].text.is_none() && d.layers[1].id == id);
+        assert_eq!(d.layers[1].parent, Some(d.layers[2].id));
+        d.groups_ok().unwrap();
+        // and the check does catch a layer that claims a group it isn't next to
+        let mut bad = d.clone();
+        bad.layers[0].parent = Some(bad.layers[2].id); // [bg in G, text not in G, G]
+        bad.layers[1].parent = None;
+        assert!(bad.groups_ok().is_err());
+        // the last real layer can't be deleted out from under an empty group
+        let mut d = Document::new(4, 4, [0, 0, 0, 255]).unwrap();
+        d.new_group();
+        d.active = 0;
+        assert!(!d.delete_layer());
     }
 
     #[test]

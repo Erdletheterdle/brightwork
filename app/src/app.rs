@@ -39,6 +39,8 @@ pub struct Tab {
     pub pending: Option<(String, Document)>,
     /// Pen tool: the selected vector shape and point.
     pub pen: crate::pen::PenSelection,
+    /// Something worth telling the user about the last change (shown once).
+    pub note: Option<String>,
 }
 
 impl Tab {
@@ -47,6 +49,7 @@ impl Tab {
         let project = path.as_ref().filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(io::PROJECT_EXT))).cloned();
         Tab {
             slot: next_slot(),
+            note: None,
             title,
             path,
             project,
@@ -70,6 +73,17 @@ impl Tab {
 
     /// Record a whole-document change made since `before` and refresh the screen.
     pub fn commit(&mut self, label: &str, before: Document) {
+        // a shape or text layer that just became plain pixels: say so (it's easy to miss)
+        for l in &self.doc.layers {
+            if l.vector.is_some() || l.text.is_some() || l.no_pixels() {
+                continue;
+            }
+            if let Some(b) = before.layers.iter().find(|b| b.id == l.id) {
+                let what = if b.text.is_some() { "text" } else if b.vector.is_some() { "shapes" } else { continue };
+                self.note = Some(format!("\"{}\" is now a pixel layer: its {what} can't be edited any more. Undo (Ctrl+Z) to get them back.", l.name));
+                break;
+            }
+        }
         self.history.record_state(label, before, &self.doc);
         self.display.invalidate_all();
         self.outline = None;
@@ -119,6 +133,8 @@ pub struct App {
     pub top_bar_bottom: f32,
     /// The compact setting the style was last built for.
     styled_compact: bool,
+    /// Text size was chosen this session (until then, new text is sized to the picture).
+    pub text_sized: bool,
     touch_mode_auto: bool,
     pub export: ExportOptions,
     pub recent: Vec<PathBuf>,
@@ -156,6 +172,7 @@ impl App {
             menu_sheet: false,
             top_bar_bottom: 60.0,
             styled_compact: false,
+            text_sized: false,
             touch_mode_auto: stored("touch_mode_auto").as_deref() != Some("0"),
             export: ExportOptions::default(),
             recent: stored("recent").map(|s| s.lines().map(PathBuf::from).collect()).unwrap_or_default(),
@@ -368,7 +385,7 @@ impl App {
     }
 
     pub fn lock_only(&mut self) -> bool {
-        let locked = self.tab().is_some_and(|t| t.doc.active_layer().locked);
+        let locked = self.tab().is_some_and(|t| t.doc.locked_at(t.doc.active));
         if locked {
             self.error("This layer is locked. Unlock it in the Layers panel to change it.");
         }
@@ -1001,6 +1018,7 @@ impl eframe::App for App {
     /// Android's Back gesture: close the menu panel or layers panel if open, otherwise act like Escape
     /// (cancels a dialog, a transform, a crop…). It never closes the app.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.shot_input(raw);
         let mut back = false;
         raw.events.retain(|e| {
             let is_back = matches!(e, egui::Event::Key { key: egui::Key::BrowserBack, .. });

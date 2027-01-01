@@ -14,12 +14,112 @@ pub struct Shot {
     applied: bool,
     requested: bool,
     applied_at: f64,
+    /// Real input played after the script, one frame's events at a time (clicks, drags, keys, typing),
+    /// so menus, dialogs and the canvas get exercised the way a person would use them.
+    input: std::collections::VecDeque<Vec<egui::Event>>,
+}
+
+fn nums(v: &str) -> Vec<f32> {
+    v.split(',').filter_map(|n| n.trim().parse().ok()).collect()
+}
+
+fn modifiers(ctrl: bool, shift: bool) -> egui::Modifiers {
+    egui::Modifiers { ctrl: ctrl && !cfg!(target_os = "macos"), mac_cmd: ctrl && cfg!(target_os = "macos"), command: ctrl, shift, alt: false }
+}
+
+fn key_named(name: &str) -> Option<egui::Key> {
+    Some(match name {
+        "enter" => egui::Key::Enter,
+        "escape" | "esc" => egui::Key::Escape,
+        "delete" => egui::Key::Delete,
+        "backspace" => egui::Key::Backspace,
+        "tab" => egui::Key::Tab,
+        "z" => egui::Key::Z,
+        "g" => egui::Key::G,
+        "t" => egui::Key::T,
+        "a" => egui::Key::A,
+        "d" => egui::Key::D,
+        "j" => egui::Key::J,
+        _ => return None,
+    })
+}
+
+/// Input steps (positions in points, as the window's layout uses them):
+/// `move=x,y` `click=x,y` `rclick=x,y` `dclick=x,y` `drag=x1,y1,x2,y2` `key=ctrl+shift+g` `type=words` `wait=frames`
+fn input_frames(k: &str, v: &str) -> Option<Vec<Vec<egui::Event>>> {
+    use egui::{Event, PointerButton, Pos2};
+    let press = |p: Pos2, b: PointerButton, down: bool| Event::PointerButton { pos: p, button: b, pressed: down, modifiers: Default::default() };
+    let frames = match k {
+        "click" | "rclick" | "dclick" => {
+            let n = nums(v);
+            let p = Pos2::new(*n.first()?, *n.get(1)?);
+            let b = if k == "rclick" { PointerButton::Secondary } else { PointerButton::Primary };
+            let mut f = vec![vec![Event::PointerMoved(p)], vec![press(p, b, true)], vec![press(p, b, false)]];
+            if k == "dclick" {
+                f.push(vec![press(p, b, true)]);
+                f.push(vec![press(p, b, false)]);
+            }
+            f.extend([vec![], vec![], vec![]]);
+            f
+        }
+        "drag" => {
+            let n = nums(v);
+            let (a, b) = (Pos2::new(*n.first()?, *n.get(1)?), Pos2::new(*n.get(2)?, *n.get(3)?));
+            let mut f = vec![vec![Event::PointerMoved(a)], vec![press(a, PointerButton::Primary, true)]];
+            for i in 1..=12 {
+                f.push(vec![Event::PointerMoved(a + (b - a) * (i as f32 / 12.0))]);
+            }
+            f.push(vec![press(b, PointerButton::Primary, false)]);
+            f.extend([vec![], vec![], vec![]]);
+            f
+        }
+        "key" => {
+            let parts: Vec<&str> = v.split('+').collect();
+            let key = key_named(parts.last()?)?;
+            let m = modifiers(parts.contains(&"ctrl"), parts.contains(&"shift"));
+            let ev = |down| Event::Key { key, physical_key: None, pressed: down, repeat: false, modifiers: m };
+            vec![vec![ev(true)], vec![ev(false)], vec![], vec![]]
+        }
+        "type" => vec![vec![Event::Text(v.replace("\\n", "\n"))], vec![], vec![]],
+        "wait" => vec![vec![]; v.parse().unwrap_or(10)],
+        "move" => {
+            let n = nums(v);
+            vec![vec![Event::PointerMoved(Pos2::new(*n.first()?, *n.get(1)?))], vec![], vec![], vec![]]
+        }
+        _ => return None,
+    };
+    Some(frames)
 }
 
 pub fn from_env() -> Option<Shot> {
     let path = std::env::var("BRIGHTWORK_SHOT").ok()?;
-    let script = std::env::var("BRIGHTWORK_SCRIPT").unwrap_or_default().split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-    Some(Shot { path, script, frames: 0, applied: false, requested: false, applied_at: 0.0 })
+    let mut script = vec![];
+    let mut input = std::collections::VecDeque::new();
+    for step in std::env::var("BRIGHTWORK_SCRIPT").unwrap_or_default().split(';').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let (k, v) = step.split_once('=').unwrap_or((step, ""));
+        match input_frames(k, v) {
+            Some(f) => input.extend(f),
+            None => script.push(step.to_string()),
+        }
+    }
+    Some(Shot { path, script, frames: 0, applied: false, requested: false, applied_at: 0.0, input })
+}
+
+impl App {
+    /// Feed the next frame of scripted input (called from the raw input hook).
+    pub fn shot_input(&mut self, raw: &mut egui::RawInput) {
+        let Some(shot) = self.shot.as_mut() else { return };
+        if !shot.applied || shot.frames < 8 {
+            return;
+        }
+        if let Some(evs) = shot.input.pop_front() {
+            raw.events.extend(evs);
+            if shot.input.is_empty() {
+                shot.frames = 0;
+                shot.applied_at = raw.time.unwrap_or(shot.applied_at);
+            }
+        }
+    }
 }
 
 impl App {
@@ -252,7 +352,7 @@ impl App {
             }
         }
         // wait for windows to finish fading in / sizing
-        if shot.applied && idle && shot.frames > 20 && ctx.input(|i| i.time) - shot.applied_at > 0.8 && !shot.requested {
+        if shot.applied && idle && shot.input.is_empty() && shot.frames > 20 && ctx.input(|i| i.time) - shot.applied_at > 0.8 && !shot.requested {
             shot.requested = true;
             // screenshot runs are throwaway: don't stop at "Save changes?" on the way out
             for t in &mut self.tabs {

@@ -192,7 +192,8 @@ fn plain_vector(l: &crate::Layer) -> bool {
 /// up to the last layer that SVG can't show exactly (photos, adjustments, blend modes, styles) is
 /// flattened into one embedded PNG underneath them.
 fn to_svg(doc: &Document) -> Result<String, IoError> {
-    let visible: Vec<usize> = (0..doc.layers.len()).filter(|&i| doc.layers[i].visible).collect();
+    // group headers hold nothing; a layer in a hidden group is hidden, and group opacity applies
+    let visible: Vec<usize> = (0..doc.layers.len()).filter(|&i| !doc.layers[i].is_group && doc.effective(i).0).collect();
     let cut = visible.iter().rev().find(|&&i| !plain_vector(&doc.layers[i])).copied();
     let mut shapes = crate::vector::VectorLayer::default();
     for &i in &visible {
@@ -202,7 +203,7 @@ fn to_svg(doc: &Document) -> Result<String, IoError> {
         let l = &doc.layers[i];
         for sh in &l.vector.as_ref().expect("plain vector layer").shapes {
             let mut sh = sh.clone();
-            sh.opacity *= l.opacity;
+            sh.opacity *= doc.effective(i).1;
             shapes.shapes.push(sh);
         }
     }
@@ -431,7 +432,17 @@ pub fn open_project(path: &Path) -> Result<Document, IoError> {
         None
     };
     let active = meta.active.min(layers.len() - 1);
-    Ok(Document { width: meta.width, height: meta.height, layers, active, selection })
+    let mut doc = Document { width: meta.width, height: meta.height, layers, active, selection };
+    if doc.groups_ok().is_err() || doc.layers.iter().all(|l| l.is_group) {
+        // a damaged group layout: keep every layer, drop the groups
+        doc.layers.retain(|l| !l.is_group);
+        if doc.layers.is_empty() {
+            return Err(IoError("The project has no layers.".into()));
+        }
+        doc.layers.iter_mut().for_each(|l| l.parent = None);
+        doc.active = doc.active.min(doc.layers.len() - 1);
+    }
+    Ok(doc)
 }
 
 #[cfg(test)]
@@ -471,6 +482,25 @@ mod tests {
         assert_eq!(back.layers[1].parent, Some(back.layers[2].id));
         assert_eq!(back.layers[0].parent, None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn svg_export_skips_hidden_groups_and_sees_through_headers() {
+        use crate::vector::{VShape, VectorLayer};
+        let mut doc = Document::new(20, 20, [0, 0, 0, 0]).unwrap();
+        doc.layers[0].visible = false;
+        let mut a = VShape::from_polygon(&[(1.0, 1.0), (9.0, 1.0), (9.0, 9.0)], true);
+        a.fill = Some([255, 0, 0, 255]);
+        doc.add_layer(Layer::vector("a", VectorLayer { shapes: vec![a.clone()] }, 20, 20));
+        doc.group_active();
+        doc.layers[2].opacity = 0.5;
+        doc.add_layer(Layer::vector("b", VectorLayer { shapes: vec![a] }, 20, 20));
+        let svg = to_svg(&doc).unwrap();
+        assert!(!svg.contains("<image"), "a group header shouldn't force a flattened picture");
+        assert!(svg.contains("opacity=\"0.5\""), "group opacity is applied");
+        doc.layers[2].visible = false;
+        let svg2 = to_svg(&doc).unwrap();
+        assert_eq!(svg2.matches("<path").count(), 1, "shapes in a hidden group aren't exported");
     }
 
     #[test]

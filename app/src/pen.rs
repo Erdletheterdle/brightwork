@@ -298,7 +298,7 @@ fn edit_input(app: &mut App, response: &egui::Response, p: Vec2, press: bool, re
         let order: Vec<usize> = std::iter::once(active).chain((0..tab.doc.layers.len()).rev().filter(|&i| i != active)).collect();
         for i in order {
             let l = &tab.doc.layers[i];
-            if !l.visible || l.locked {
+            if !tab.doc.effective(i).0 || tab.doc.locked_at(i) {
                 continue;
             }
             let Some(vl) = &l.vector else { continue };

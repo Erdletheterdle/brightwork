@@ -359,7 +359,8 @@ fn layer_menu(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     let (clip, is_adj) = app.tab().map_or((false, false), |t| (t.doc.active_layer().clip, t.doc.active_layer().is_adjustment()));
-    if ui.button(if clip { "Release clipping mask" } else { "Clip to layer below" }).clicked() {
+    let is_group = app.tab().is_some_and(|t| t.doc.active_layer().is_group);
+    if !is_group && ui.button(if clip { "Release clipping mask" } else { "Clip to layer below" }).clicked() {
         app.edit("Clipping mask", |d| {
             let l = d.active_layer_mut();
             l.clip = !l.clip;
@@ -393,7 +394,6 @@ fn layer_menu(app: &mut App, ui: &mut egui::Ui) {
             }
         });
     }
-    let is_group = app.tab().is_some_and(|t| t.doc.active_layer().is_group);
     if is_group && ui.button("Ungroup (Ctrl+Shift+G)").clicked() {
         app.edit("Ungroup", |d| Ok(d.ungroup()));
     }
@@ -409,12 +409,16 @@ fn layer_menu(app: &mut App, ui: &mut egui::Ui) {
     }
     ui.separator();
     for (label, t) in [("Flip layer horizontally", transform::Turn::FlipH), ("Flip layer vertically", transform::Turn::FlipV), ("Rotate layer 180°", transform::Turn::Half)] {
-        if ui.button(label).clicked() && !app.layer_locked() {
+        // a group turns everything inside it
+        if ui.button(label).clicked() && !(if is_group { app.lock_only() } else { app.layer_locked() }) {
             app.edit(label, |d| {
                 transform::turn_layer(d, t);
                 Ok(true)
             });
         }
+    }
+    if is_group {
+        return; // (masks belong to the layers inside a group)
     }
     ui.separator();
     if ui.button("Mask from selection").clicked() {
@@ -1051,14 +1055,18 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     });
-    ui.horizontal(|ui| {
-        ui.label("Blend");
-        egui::ComboBox::from_id_salt("blend").selected_text(blend.name()).show_ui(ui, |ui| {
-            for m in BlendMode::ALL {
-                ui.selectable_value(&mut blend, m, m.name());
-            }
+    // groups pass their layers straight through: blend, clip and styles belong to the layers inside
+    let is_group = tab.doc.active_layer().is_group;
+    if !is_group {
+        ui.horizontal(|ui| {
+            ui.label("Blend");
+            egui::ComboBox::from_id_salt("blend").selected_text(blend.name()).show_ui(ui, |ui| {
+                for m in BlendMode::ALL {
+                    ui.selectable_value(&mut blend, m, m.name());
+                }
+            });
         });
-    });
+    }
     if blend != tab.doc.active_layer().blend {
         let before = tab.doc.clone();
         tab.doc.active_layer_mut().blend = blend;
@@ -1079,8 +1087,10 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
         });
     }
     let mut clip = tab.doc.active_layer().clip;
-    let edit_adj = ui
-        .horizontal_wrapped(|ui| {
+    let edit_adj = if is_group {
+        (false, false)
+    } else {
+        ui.horizontal_wrapped(|ui| {
             if ui.checkbox(&mut clip, "Clip to layer below").on_hover_text("Only show where the layer below has pixels").changed() {
                 let before = tab.doc.clone();
                 tab.doc.active_layer_mut().clip = clip;
@@ -1089,7 +1099,8 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
             let style = !is_adj && ui.button("fx Style…").on_hover_text("Drop shadow, glow, outline, colour overlay").clicked();
             (is_adj && ui.button("Edit adjustment…").clicked(), style)
         })
-        .inner;
+        .inner
+    };
     let (edit_adj, open_style) = edit_adj;
     let mut new_adj = None;
     ui.horizontal_wrapped(|ui| {
@@ -1287,8 +1298,12 @@ pub fn welcome(app: &mut App, ui: &mut egui::Ui) {
 }
 
 pub fn toast(app: &mut App, ctx: &egui::Context) {
+    if let Some(n) = app.tabs.iter_mut().find_map(|t| t.note.take()) {
+        app.say(n);
+    }
     let Some((text, at, is_error)) = app.toast.clone() else { return };
-    let life = if is_error { 7.0 } else { 2.5 };
+    // long messages stay up longer
+    let life = if is_error { 7.0 } else { 2.5 } + text.chars().count() as f32 / 40.0;
     if at.elapsed().as_secs_f32() > life {
         app.toast = None;
         return;
