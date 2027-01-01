@@ -41,6 +41,10 @@ pub struct Tab {
     pub pen: crate::pen::PenSelection,
     /// Something worth telling the user about the last change (shown once).
     pub note: Option<String>,
+    /// A guide being dragged (out of a ruler, or an existing one with the Move tool).
+    pub guide_drag: Option<crate::canvas::GuideDrag>,
+    /// What the layer being moved covered when the drag started (for snapping its edges).
+    pub move_bounds: Option<brightwork_core::Rect>,
 }
 
 impl Tab {
@@ -50,6 +54,8 @@ impl Tab {
         Tab {
             slot: next_slot(),
             note: None,
+            guide_drag: None,
+            move_bounds: None,
             title,
             path,
             project,
@@ -190,6 +196,12 @@ impl App {
         }
         // on Android an earlier build mistook fingers for a pen and turned this on
         app.settings.fingers_pan = stored("fingers_pan").as_deref() == Some("1") && !cfg!(target_os = "android");
+        app.settings.show_rulers = stored("rulers").as_deref() == Some("1");
+        app.settings.show_grid = stored("grid").as_deref() == Some("1");
+        app.settings.snap = stored("snap").as_deref() != Some("0");
+        if let Some(g) = stored("grid_size").and_then(|s| s.parse::<f32>().ok()).filter(|g| g.is_finite() && *g >= 1.0) {
+            app.settings.grid_size = g;
+        }
         crate::panels::apply_style(&cc.egui_ctx, app.touch_mode, false);
         for f in files {
             app.open_path(&cc.egui_ctx, f);
@@ -822,6 +834,9 @@ impl App {
                 Ok(true)
             });
         }
+        if pressed(cmd, Key::R) {
+            self.settings.show_rulers = !self.settings.show_rulers;
+        }
         if pressed(cmd, Key::J) {
             self.edit("Duplicate layer", |d| {
                 d.duplicate_layer();
@@ -880,6 +895,10 @@ impl App {
         storage.set_string("touch_mode", if self.touch_mode { "1" } else { "0" }.into());
         storage.set_string("touch_mode_auto", if self.touch_mode_auto { "1" } else { "0" }.into());
         storage.set_string("fingers_pan", if self.settings.fingers_pan { "1" } else { "0" }.into());
+        storage.set_string("rulers", if self.settings.show_rulers { "1" } else { "0" }.into());
+        storage.set_string("grid", if self.settings.show_grid { "1" } else { "0" }.into());
+        storage.set_string("snap", if self.settings.snap { "1" } else { "0" }.into());
+        storage.set_string("grid_size", self.settings.grid_size.to_string());
         storage.set_string("recent", self.recent.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"));
         if let Some(d) = &self.last_dir {
             storage.set_string("last_dir", d.display().to_string());

@@ -133,9 +133,153 @@ fn touch_info(ctx: &egui::Context) -> TouchInfo {
     t
 }
 
+/// A guide on the move: a new one out of a ruler (`index` None) or an existing one.
+#[derive(Clone, Copy, Debug)]
+pub struct GuideDrag {
+    pub index: Option<usize>,
+    pub vertical: bool,
+    pub at: f32,
+    /// Over the picture area (let go outside it and the guide goes away).
+    pub inside: bool,
+}
+
+/// Snap distance in picture pixels: a few screen points, whatever the zoom.
+fn snap_tolerance(view: &View, touch: bool) -> f32 {
+    (if touch { 14.0 } else { 8.0 }) / view.zoom
+}
+
+/// Lines worth snapping to along one axis (x if `vertical`): guides, the canvas edges and centre.
+fn snap_lines(tab: &Tab, vertical: bool) -> Vec<f32> {
+    let size = if vertical { tab.doc.width } else { tab.doc.height } as f32;
+    let mut v: Vec<f32> = tab.doc.guides.iter().filter(|g| g.vertical == vertical).map(|g| g.at).collect();
+    v.extend([0.0, size / 2.0, size]);
+    v
+}
+
+/// The nearest snap line (or grid line) to `x` within `tol`.
+fn snap_axis(x: f32, lines: &[f32], grid: Option<f32>, tol: f32) -> Option<f32> {
+    let mut best: Option<f32> = None;
+    let mut consider = |t: f32| {
+        if (t - x).abs() <= tol && best.is_none_or(|b| (t - x).abs() < (b - x).abs()) {
+            best = Some(t);
+        }
+    };
+    lines.iter().for_each(|&t| consider(t));
+    if let Some(g) = grid {
+        consider((x / g).round() * g);
+    }
+    best
+}
+
+/// A pointer position pulled onto nearby guides, edges and grid lines.
+pub fn snap_point(tab: &Tab, settings: &crate::tools::Settings, p: Vec2, touch: bool) -> Vec2 {
+    let tol = snap_tolerance(&tab.view, touch);
+    let grid = settings.show_grid.then_some(settings.grid_size.max(1.0));
+    let x = snap_axis(p.x, &snap_lines(tab, true), grid, tol).unwrap_or(p.x);
+    let y = snap_axis(p.y, &snap_lines(tab, false), grid, tol).unwrap_or(p.y);
+    vec2(x, y)
+}
+
+/// A whole-pixel move of a layer covering `b`, adjusted so an edge or its centre lands on a snap line.
+fn snap_move(tab: &Tab, settings: &crate::tools::Settings, b: Rect, raw: Vec2, touch: bool) -> (i64, i64) {
+    let tol = snap_tolerance(&tab.view, touch);
+    let grid = settings.show_grid.then_some(settings.grid_size.max(1.0));
+    let axis = |lo: f32, len: f32, d: f32, vertical: bool| -> i64 {
+        let lines = snap_lines(tab, vertical);
+        let mut best: Option<(f32, f32)> = None; // (distance, correction)
+        for c in [lo, lo + len / 2.0, lo + len] {
+            if let Some(t) = snap_axis(c + d, &lines, grid, tol) {
+                let dist = (t - (c + d)).abs();
+                if best.is_none_or(|(bd, _)| dist < bd) {
+                    best = Some((dist, t - c));
+                }
+            }
+        }
+        best.map_or(d, |(_, moved)| moved).round() as i64
+    };
+    (axis(b.x as f32, b.w as f32, raw.x, true), axis(b.y as f32, b.h as f32, raw.y, false))
+}
+
+/// The guide under a screen position, if any (for picking one up with the Move tool).
+fn guide_at(tab: &Tab, pos: Pos2) -> Option<usize> {
+    tab.doc.guides.iter().position(|g| {
+        let s = tab.view.to_screen(vec2(g.at, g.at));
+        if g.vertical { (s.x - pos.x).abs() < 5.0 } else { (s.y - pos.y).abs() < 5.0 }
+    })
+}
+
+/// Tick spacing in picture pixels: a round number at least `min_pts` screen points apart.
+fn ruler_step(zoom: f32, min_pts: f32) -> f32 {
+    let mut m = 1.0f32;
+    loop {
+        for s in [1.0, 2.0, 5.0] {
+            if s * m * zoom >= min_pts {
+                return s * m;
+            }
+        }
+        m *= 10.0;
+        if m > 1e6 {
+            return m;
+        }
+    }
+}
+
+fn draw_rulers(ui: &egui::Ui, view: &View, full: egui::Rect, area: egui::Rect, pointer: Option<Pos2>) {
+    let p = ui.painter_at(full);
+    let bg = Color32::from_gray(32);
+    let fg = Color32::from_gray(170);
+    let top = egui::Rect::from_min_max(pos2(area.left(), full.top()), pos2(full.right(), area.top()));
+    let left = egui::Rect::from_min_max(pos2(full.left(), area.top()), pos2(area.left(), full.bottom()));
+    p.rect_filled(egui::Rect::from_min_max(full.min, area.min), 0.0, bg);
+    p.rect_filled(top, 0.0, bg);
+    p.rect_filled(left, 0.0, bg);
+    let major = ruler_step(view.zoom, 64.0);
+    let minor = major / if major >= 5.0 && (major / 5.0) * view.zoom >= 7.0 { 5.0 } else { 1.0 };
+    let font = egui::FontId::proportional(10.0);
+    // along the top
+    let (x0, x1) = (view.to_canvas(top.left_top()).x, view.to_canvas(top.right_top()).x);
+    let mut x = (x0 / minor).floor() * minor;
+    while x <= x1 {
+        let sx = view.to_screen(vec2(x, 0.0)).x;
+        let is_major = (x / major).round() * major == x;
+        let len = if is_major { top.height() } else { top.height() * 0.3 };
+        p.vline(sx, (top.bottom() - len)..=top.bottom(), egui::Stroke::new(1.0, fg));
+        if is_major {
+            p.text(pos2(sx + 3.0, top.top() + 1.0), egui::Align2::LEFT_TOP, format!("{x:.0}"), font.clone(), fg);
+        }
+        x += minor;
+    }
+    // down the left
+    let (y0, y1) = (view.to_canvas(left.left_top()).y, view.to_canvas(left.left_bottom()).y);
+    let mut y = (y0 / minor).floor() * minor;
+    while y <= y1 {
+        let sy = view.to_screen(vec2(0.0, y)).y;
+        let is_major = (y / major).round() * major == y;
+        let len = if is_major { left.width() } else { left.width() * 0.3 };
+        p.hline((left.right() - len)..=left.right(), sy, egui::Stroke::new(1.0, fg));
+        if is_major {
+            // digits stacked so they fit the narrow strip
+            let label = format!("{y:.0}");
+            for (k, ch) in label.chars().enumerate() {
+                p.text(pos2(left.left() + 2.0, sy + 2.0 + k as f32 * 9.0), egui::Align2::LEFT_TOP, ch, font.clone(), fg);
+            }
+        }
+        y += minor;
+    }
+    // where the pointer is
+    if let Some(ptr) = pointer.filter(|q| area.contains(*q)) {
+        let c = Color32::from_rgb(0, 200, 255);
+        p.vline(ptr.x, top.y_range(), egui::Stroke::new(1.0, c));
+        p.hline(left.x_range(), ptr.y, egui::Stroke::new(1.0, c));
+    }
+}
+
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
-    let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+    let (full, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+    let ruler = if app.settings.show_rulers { if app.touch_mode { 26.0 } else { 18.0 } } else { 0.0 };
+    let rect = egui::Rect::from_min_max(full.min + vec2(ruler, ruler), full.max);
+    let response = ui.interact(rect, ui.id().with("canvas-area"), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     let ppp = ctx.pixels_per_point();
     let tool = app.tool;
@@ -177,6 +321,58 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     let gesturing = matches!(tab.interaction, Interaction::Gesture { .. });
 
+    // ---- guides: drag one out of a ruler; let go off the picture to remove it ----
+    if ruler > 0.0 {
+        let top = egui::Rect::from_min_max(pos2(rect.left(), full.top()), pos2(full.right(), rect.top()));
+        let left = egui::Rect::from_min_max(pos2(full.left(), rect.top()), pos2(rect.left(), full.bottom()));
+        for (r, vertical, name) in [(top, false, "ruler-top"), (left, true, "ruler-left")] {
+            let resp = ui.interact(r, ui.id().with(name), Sense::drag()).on_hover_cursor(if vertical { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
+            if resp.drag_started() {
+                tab.guide_drag = Some(GuideDrag { index: None, vertical, at: 0.0, inside: false });
+            }
+        }
+    }
+    if let Some(g) = tab.guide_drag.as_mut() {
+        if let Some(ptr) = ctx.pointer_latest_pos() {
+            let c = tab.view.to_canvas(ptr);
+            g.at = (if g.vertical { c.x } else { c.y }).round();
+            g.inside = rect.contains(ptr);
+        }
+        ctx.set_cursor_icon(if g.vertical { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
+        if !ctx.input(|i| i.pointer.any_down()) {
+            let g = tab.guide_drag.take().expect("guide drag");
+            let size = if g.vertical { tab.doc.width } else { tab.doc.height } as f32;
+            let keep = g.inside && (0.0..=size).contains(&g.at);
+            let before = tab.doc.clone();
+            let guide = brightwork_core::document::Guide { vertical: g.vertical, at: g.at };
+            let label = match (g.index, keep) {
+                (Some(i), true) if i < tab.doc.guides.len() => {
+                    tab.doc.guides[i] = guide;
+                    Some("Move guide")
+                }
+                (Some(i), false) if i < tab.doc.guides.len() => {
+                    tab.doc.guides.remove(i);
+                    Some("Remove guide")
+                }
+                (None, true) => {
+                    tab.doc.guides.push(guide);
+                    Some("Add guide")
+                }
+                _ => None,
+            };
+            if let Some(l) = label {
+                tab.commit(l, before);
+            }
+        }
+        ctx.request_repaint();
+    }
+    let guiding = tab.guide_drag.is_some();
+    if tool == Tool::Move && !guiding && response.hovered() {
+        if let Some(i) = response.hover_pos().and_then(|p| guide_at(tab, p)) {
+            ctx.set_cursor_icon(if tab.doc.guides[i].vertical { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
+        }
+    }
+
     // ---- mouse wheel: notches zoom around the cursor, trackpad scrolling pans ----
     if response.hovered() && !gesturing {
         let mut zoom_by = 1.0;
@@ -206,7 +402,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let pressure = touch.pressure.unwrap_or(1.0);
     let secondary = ctx.input(|i| i.pointer.secondary_down() || i.pointer.button_released(egui::PointerButton::Secondary));
 
-    if !gesturing {
+    if !gesturing && !guiding {
         if response.drag_started() && (tool == Tool::Hand || space || middle || finger_pans) {
             cancel_interaction(tab);
             tab.interaction = Interaction::Pan;
@@ -245,6 +441,37 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if view.zoom >= 12.0 {
         pixel_grid(&painter, &view, tab.doc.width, tab.doc.height);
     }
+    // the grid, when it's on and not too dense to see
+    let gs = app.settings.grid_size.max(1.0);
+    if app.settings.show_grid && gs * view.zoom >= 6.0 {
+        let c = Color32::from_rgba_unmultiplied(255, 255, 255, 60);
+        let vis = canvas_rect.intersect(rect);
+        let (a, b) = (view.to_canvas(vis.min), view.to_canvas(vis.max));
+        let mut x = (a.x / gs).ceil() * gs;
+        while x <= b.x {
+            painter.vline(view.to_screen(vec2(x, 0.0)).x, vis.y_range(), egui::Stroke::new(1.0, c));
+            x += gs;
+        }
+        let mut y = (a.y / gs).ceil() * gs;
+        while y <= b.y {
+            painter.hline(vis.x_range(), view.to_screen(vec2(0.0, y)).y, egui::Stroke::new(1.0, c));
+            y += gs;
+        }
+    }
+    // guides (the one being dragged shows where it's going)
+    let guide_col = Color32::from_rgb(0, 200, 255);
+    for (i, g) in tab.doc.guides.iter().enumerate() {
+        if tab.guide_drag.is_some_and(|d| d.index == Some(i)) {
+            continue;
+        }
+        let s = view.to_screen(vec2(g.at, g.at));
+        if g.vertical { painter.vline(s.x, rect.y_range(), egui::Stroke::new(1.0, guide_col)) } else { painter.hline(rect.x_range(), s.y, egui::Stroke::new(1.0, guide_col)) };
+    }
+    if let Some(g) = tab.guide_drag.filter(|g| g.inside) {
+        let s = view.to_screen(vec2(g.at, g.at));
+        let st = egui::Stroke::new(1.5, guide_col);
+        if g.vertical { painter.vline(s.x, rect.y_range(), st) } else { painter.hline(rect.x_range(), s.y, st) };
+    }
     draw_selection(tab, &painter, &ctx);
     draw_interaction(tab, &painter, touch_mode);
     crate::freetransform::draw(tab, &painter, touch_mode);
@@ -262,6 +489,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     if let Some(hover) = response.hover_pos() {
         draw_cursor(app, &painter, hover, &ctx);
+    }
+    if ruler > 0.0 {
+        if let Some(t) = app.tab() {
+            draw_rulers(ui, &t.view, full, rect, ctx.pointer_latest_pos());
+        }
     }
     if matches!(app.tab().map(|t| &t.interaction), Some(Interaction::Stroke(_) | Interaction::Transform(_) | Interaction::Moving { .. } | Interaction::Selecting { .. })) {
         ctx.request_repaint();
@@ -295,7 +527,10 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
     let secondary_color = app.secondary;
     let Some(pos) = response.interact_pointer_pos().or(response.hover_pos()) else { return };
     let idx = app.current;
-    let p = app.tabs[idx].view.to_canvas(pos);
+    let mut p = app.tabs[idx].view.to_canvas(pos);
+    if app.settings.snap && matches!(tool, Tool::RectSelect | Tool::EllipseSelect | Tool::Crop | Tool::Shape | Tool::Gradient | Tool::Text | Tool::Pen) {
+        p = snap_point(&app.tabs[idx], &app.settings, p, app.touch_mode);
+    }
 
     // all pointer positions this frame, for smooth strokes at high input rates
     let moves: Vec<Vec2> = ctx.input(|i| {
@@ -583,8 +818,15 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
             }
         }
         Tool::Move => {
+            let snap = app.settings.snap;
             let tab = &mut app.tabs[idx];
             if response.drag_started() {
+                if let Some(i) = guide_at(tab, pos) {
+                    let g = tab.doc.guides[i];
+                    tab.guide_drag = Some(GuideDrag { index: Some(i), vertical: g.vertical, at: g.at, inside: true });
+                    return;
+                }
+                tab.move_bounds = snap.then(|| brightwork_core::transform::shown_bounds(&tab.doc, tab.doc.active)).flatten();
                 let b = tab.doc.block(tab.doc.active);
                 if tab.doc.locked_at(tab.doc.active) || b.clone().any(|i| tab.doc.layers[i].locked) {
                     app.layer_locked();
@@ -593,8 +835,13 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
                 tab.interaction = Interaction::Moving { start: p, original: tab.doc.active_layer().pixels.clone(), offset: (0, 0), shown: (0, 0) };
                 // (a group moves everything inside when you let go; no live preview)
             }
+            let snapped = match (&tab.interaction, tab.move_bounds) {
+                (Interaction::Moving { start, .. }, Some(b)) => Some(snap_move(tab, &app.settings, b, p - *start, app.touch_mode)),
+                _ => None,
+            };
+            let tab = &mut app.tabs[idx];
             if let Interaction::Moving { start, original, offset, shown } = &mut tab.interaction {
-                *offset = ((p.x - start.x).round() as i64, (p.y - start.y).round() as i64);
+                *offset = snapped.unwrap_or(((p.x - start.x).round() as i64, (p.y - start.y).round() as i64));
                 if *offset != *shown && !tab.doc.active_layer().is_group {
                     *shown = *offset;
                     let mut out = RgbaImage::new(tab.doc.width, tab.doc.height);

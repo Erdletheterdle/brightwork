@@ -251,6 +251,34 @@ fn checks(dir: &Path) -> Vec<(&'static str, Box<dyn FnOnce() -> Check>)> {
             ensure(n > 0 && n <= 20, &format!("the result should be a few editable points, got {n}"))?;
             Ok(format!("unite, subtract, overlap and cut-out all work; result has {n} points"))
         })),
+        ("guides and snapping", Box::new({
+            let dir = dir.to_path_buf();
+            move || {
+                use brightwork_core::document::Guide;
+                let mut doc = Document::new(400, 300, [255, 255, 255, 255]).map_err(|e| e.to_string())?;
+                doc.guides = vec![Guide { vertical: true, at: 120.0 }, Guide { vertical: false, at: 75.0 }];
+                let mut tab = crate::app::Tab::new(doc, "t".into(), None);
+                tab.view.zoom = 1.0;
+                let mut settings = crate::tools::Settings::default();
+                let p = crate::canvas::snap_point(&tab, &settings, eframe::egui::vec2(124.0, 71.0), false);
+                ensure(p == eframe::egui::vec2(120.0, 75.0), &format!("didn't snap to the guides: {p:?}"))?;
+                let p = crate::canvas::snap_point(&tab, &settings, eframe::egui::vec2(60.0, 200.0), false);
+                ensure(p == eframe::egui::vec2(60.0, 200.0), "snapped with nothing near")?;
+                settings.show_grid = true;
+                settings.grid_size = 50.0;
+                let p = crate::canvas::snap_point(&tab, &settings, eframe::egui::vec2(53.0, 198.0), false);
+                ensure(p == eframe::egui::vec2(50.0, 200.0), &format!("didn't snap to the grid: {p:?}"))?;
+                // saved with the project, and carried through a crop
+                let f = dir.join("selftest-guides.bwork");
+                io::save_project(&tab.doc, &f).map_err(|e| e.to_string())?;
+                let mut back = io::open(&f).map_err(|e| e.to_string())?;
+                let _ = std::fs::remove_file(&f);
+                ensure(back.guides == tab.doc.guides, "guides weren't saved")?;
+                transform::crop(&mut back, brightwork_core::Rect::new(20, 0, 300, 300)).map_err(|e| e.to_string())?;
+                ensure(back.guides.contains(&Guide { vertical: true, at: 100.0 }), "crop didn't move the guide")?;
+                Ok("guides, canvas and grid snapping; saved and cropped".into())
+            }
+        })),
         ("align and space out", Box::new(|| {
             use brightwork_core::transform::{align_layer, distribute, shown_bounds, AlignTo};
             let mut d = Document::new(200, 100, [255, 255, 255, 255]).map_err(|e| e.to_string())?;

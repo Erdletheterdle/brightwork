@@ -71,7 +71,7 @@ fn resize_gray(m: &GrayImage, w: u32, h: u32) -> GrayImage {
     imageops::resize(m, w, h, FilterType::Triangle)
 }
 
-pub fn resize(doc: &mut Document, w: u32, h: u32, how: Resample) -> Result<(), DocError> {
+fn resize_pixels(doc: &mut Document, w: u32, h: u32, how: Resample) -> Result<(), DocError> {
     check_size(w, h)?;
     let (sx, sy) = (w as f32 / doc.width as f32, h as f32 / doc.height as f32);
     for l in &mut doc.layers {
@@ -100,7 +100,7 @@ impl Default for Anchor {
 }
 
 /// Change the canvas without scaling. New area of the bottom layer is filled with `fill`; other layers get transparency.
-pub fn canvas_size(doc: &mut Document, w: u32, h: u32, anchor: Anchor, fill: [u8; 4]) -> Result<(), DocError> {
+fn canvas_size_pixels(doc: &mut Document, w: u32, h: u32, anchor: Anchor, fill: [u8; 4]) -> Result<(), DocError> {
     check_size(w, h)?;
     let off = |old: u32, new: u32, a: u8| -> i64 {
         match a {
@@ -134,7 +134,7 @@ pub fn canvas_size(doc: &mut Document, w: u32, h: u32, anchor: Anchor, fill: [u8
     Ok(())
 }
 
-pub fn crop(doc: &mut Document, r: Rect) -> Result<(), DocError> {
+fn crop_pixels(doc: &mut Document, r: Rect) -> Result<(), DocError> {
     let r = r.intersect(&doc.bounds());
     check_size(r.w, r.h)?;
     for l in &mut doc.layers {
@@ -182,7 +182,7 @@ fn turn_point(t: Turn, w: f32, h: f32) -> impl Fn((f32, f32)) -> (f32, f32) {
     }
 }
 
-pub fn turn(doc: &mut Document, t: Turn) {
+fn turn_pixels(doc: &mut Document, t: Turn) {
     let (w0, h0) = (doc.width as f32, doc.height as f32);
     let (nw, nh) = if matches!(t, Turn::Cw90 | Turn::Ccw90) { (doc.height, doc.width) } else { (doc.width, doc.height) };
     for l in &mut doc.layers {
@@ -293,7 +293,7 @@ fn rotate_rgba(img: &RgbaImage, degrees: f32, w: u32, h: u32, fill: Option<[u8; 
 
 /// Rotate the whole document by any angle (clockwise, degrees). With `expand` the canvas grows to fit;
 /// the bottom layer's uncovered corners get `fill`.
-pub fn rotate(doc: &mut Document, degrees: f32, expand: bool, fill: [u8; 4]) -> Result<(), DocError> {
+fn rotate_pixels(doc: &mut Document, degrees: f32, expand: bool, fill: [u8; 4]) -> Result<(), DocError> {
     let (w0, h0) = (doc.width as f32, doc.height as f32);
     let (s, c) = degrees.to_radians().sin_cos();
     let (w, h) = if expand {
@@ -377,6 +377,68 @@ impl Placement {
         let i = Placement::identity(from);
         (self.cx - i.cx).abs() < 0.01 && (self.cy - i.cy).abs() < 0.01 && (self.sx - 1.0).abs() < 1e-4 && (self.sy - 1.0).abs() < 1e-4 && self.angle_deg.abs() < 1e-3
     }
+}
+
+// --- whole-picture changes, with the guides carried along --------------------------------------
+
+/// Move every guide with `f` (a point on the old canvas → the new canvas); ones that end up
+/// off the picture go.
+use crate::document::Guide;
+fn map_guides(doc: &mut Document, f: impl Fn((f32, f32)) -> (f32, f32)) {
+    let (w, h) = (doc.width as f32, doc.height as f32);
+    doc.guides = std::mem::take(&mut doc.guides)
+        .into_iter()
+        .filter_map(|g| {
+            // two points on the guide, mapped: if their x stays equal the guide is (now) vertical
+            let (a, b) = if g.vertical { ((g.at, 0.0), (g.at, 100.0)) } else { ((0.0, g.at), (100.0, g.at)) };
+            let (a, b) = (f(a), f(b));
+            let g = if (a.0 - b.0).abs() < 1e-3 { Guide { vertical: true, at: a.0 } } else { Guide { vertical: false, at: a.1 } };
+            (g.at.is_finite() && g.at >= 0.0 && g.at <= if g.vertical { w } else { h }).then_some(g)
+        })
+        .collect();
+}
+
+pub fn resize(doc: &mut Document, w: u32, h: u32, how: Resample) -> Result<(), DocError> {
+    let (sx, sy) = (w as f32 / doc.width as f32, h as f32 / doc.height as f32);
+    resize_pixels(doc, w, h, how)?;
+    map_guides(doc, |(x, y)| (x * sx, y * sy));
+    Ok(())
+}
+
+pub fn canvas_size(doc: &mut Document, w: u32, h: u32, anchor: Anchor, fill: [u8; 4]) -> Result<(), DocError> {
+    let (w0, h0) = (doc.width, doc.height);
+    canvas_size_pixels(doc, w, h, anchor, fill)?;
+    let off = |old: u32, new: u32, a: u8| -> f32 {
+        match a {
+            0 => 0.0,
+            1 => ((new as i64 - old as i64) / 2) as f32,
+            _ => (new as i64 - old as i64) as f32,
+        }
+    };
+    let (dx, dy) = (off(w0, w, anchor.0), off(h0, h, anchor.1));
+    map_guides(doc, |(x, y)| (x + dx, y + dy));
+    Ok(())
+}
+
+pub fn crop(doc: &mut Document, r: Rect) -> Result<(), DocError> {
+    let r2 = r.intersect(&doc.bounds());
+    crop_pixels(doc, r)?;
+    map_guides(doc, |(x, y)| (x - r2.x as f32, y - r2.y as f32));
+    Ok(())
+}
+
+pub fn turn(doc: &mut Document, t: Turn) {
+    let (w0, h0) = (doc.width as f32, doc.height as f32);
+    turn_pixels(doc, t);
+    let f = turn_point(t, w0, h0);
+    map_guides(doc, f);
+}
+
+/// Rotating by any angle: the guides no longer line up with anything, so they go.
+pub fn rotate(doc: &mut Document, degrees: f32, expand: bool, fill: [u8; 4]) -> Result<(), DocError> {
+    rotate_pixels(doc, degrees, expand, fill)?;
+    doc.guides.clear();
+    Ok(())
 }
 
 /// Which edge or centre to line a layer up with.
@@ -573,6 +635,24 @@ pub fn free_transform(doc: &mut Document, from: Rect, p: &Placement) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guides_follow_the_picture() {
+        use crate::document::Guide;
+        let mut d = Document::new(100, 50, [0, 0, 0, 255]).unwrap();
+        d.guides = vec![Guide { vertical: true, at: 30.0 }, Guide { vertical: false, at: 10.0 }];
+        resize(&mut d, 200, 100, Resample::Bilinear).unwrap();
+        assert_eq!(d.guides, [Guide { vertical: true, at: 60.0 }, Guide { vertical: false, at: 20.0 }]);
+        crop(&mut d, Rect::new(50, 0, 150, 100)).unwrap();
+        assert_eq!(d.guides[0], Guide { vertical: true, at: 10.0 });
+        turn(&mut d, Turn::Cw90); // 150×100 → 100×150; x=10 becomes a horizontal guide
+        assert!(d.guides.iter().any(|g| !g.vertical && (g.at - 10.0).abs() < 1e-3), "{:?}", d.guides);
+        crop(&mut d, Rect::new(0, 50, 100, 100)).unwrap(); // that guide is now off the picture
+        assert!(d.guides.iter().all(|g| g.vertical || g.at >= 0.0));
+        assert_eq!(d.guides.iter().filter(|g| !g.vertical).count(), 0);
+        rotate(&mut d, 10.0, true, [0; 4]).unwrap();
+        assert!(d.guides.is_empty());
+    }
 
     #[test]
     fn align_and_distribute() {

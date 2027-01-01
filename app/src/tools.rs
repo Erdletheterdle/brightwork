@@ -128,6 +128,13 @@ impl RetouchMode {
 }
 
 pub struct Settings {
+    /// Rulers along the top and left of the picture (drag out of them for guides).
+    pub show_rulers: bool,
+    pub show_grid: bool,
+    /// Grid spacing in picture pixels.
+    pub grid_size: f32,
+    /// Selections, shapes, crops and moved layers snap to guides, the canvas and the grid.
+    pub snap: bool,
     pub shape: brightwork_core::shapes::ShapeKind,
     pub shape_fill: bool,
     pub shape_stroke: bool,
@@ -167,6 +174,10 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            show_rulers: false,
+            show_grid: false,
+            grid_size: 100.0,
+            snap: true,
             shape: brightwork_core::shapes::ShapeKind::Rectangle,
             shape_fill: true,
             shape_stroke: false,

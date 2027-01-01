@@ -10,6 +10,7 @@ A layered photo editor for Windows, written in Rust. Built for both mouse and to
 - **Free transform** (Ctrl+T): move, scale and rotate a layer or a selection with handles, or with two fingers.
 - **Tools**: brush, eraser, clone stamp, spot healing, retouch (dodge, burn, sponge, smudge, blur, sharpen), fill, gradient, shapes, eyedropper and text. Rectangle, ellipse, lasso, magic-wand and colour-range selections, with feathering. Also crop and move.
 - **Vectors and text**: the Pen tool draws and reshapes curves; shapes stay sharp and editable and export to SVG. Combine shapes: unite, subtract, keep the overlap or cut it out. Text stays editable (tap it again with the Text tool) and can be turned into shapes.
+- **Lining things up**: rulers (Ctrl+R) with guides you drag out of them, a grid, and snapping for selections, shapes, crops and moved layers. Align a layer to the canvas or selection, and space out the layers of a group evenly. Drag layers by their handle to reorder them.
 - **Layer groups**: fold layers into groups; a group's visibility and opacity apply to everything inside, and it moves, duplicates and merges as one.
 - **Content-aware fill**: select something and remove it; the gap is rebuilt from its surroundings.
 - **Adjustments, with live preview**: levels, curves, exposure, hue and saturation, vibrance, white balance, colour balance, shadows and highlights, black and white, channel mixer and more.

@@ -312,6 +312,15 @@ pub struct Document {
     pub active: usize,
     /// Canvas-size selection strength; `None` means nothing is selected (tools act everywhere).
     pub selection: Option<Arc<GrayImage>>,
+    /// Guide lines for lining things up (they don't print).
+    pub guides: Vec<Guide>,
+}
+
+/// A guide line: `vertical` ones sit at x = `at`, the others at y = `at` (canvas pixels).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Guide {
+    pub vertical: bool,
+    pub at: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -351,13 +360,13 @@ impl Document {
     /// A new document with one filled background layer.
     pub fn new(width: u32, height: u32, background: [u8; 4]) -> Result<Self, DocError> {
         check_size(width, height)?;
-        Ok(Document { width, height, layers: vec![Layer::filled("Background", width, height, background)], active: 0, selection: None })
+        Ok(Document { width, height, layers: vec![Layer::filled("Background", width, height, background)], active: 0, selection: None, guides: vec![] })
     }
 
     pub fn from_image(img: RgbaImage, name: &str) -> Result<Self, DocError> {
         check_size(img.width(), img.height())?;
         let (width, height) = img.dimensions();
-        Ok(Document { width, height, layers: vec![Layer::new(name, img)], active: 0, selection: None })
+        Ok(Document { width, height, layers: vec![Layer::new(name, img)], active: 0, selection: None, guides: vec![] })
     }
 
     pub fn bounds(&self) -> Rect {

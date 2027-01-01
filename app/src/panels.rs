@@ -317,6 +317,23 @@ pub fn menus(app: &mut App, ui: &mut egui::Ui) {
                     app.set_touch_mode(&ctx, touch, true);
                 }
                 ui.checkbox(&mut app.settings.fingers_pan, "Fingers pan and zoom, pen draws");
+                ui.separator();
+                ui.checkbox(&mut app.settings.show_rulers, "Rulers (Ctrl+R): drag out guides");
+                ui.checkbox(&mut app.settings.show_grid, "Grid");
+                if app.settings.show_grid {
+                    ui.horizontal(|ui| {
+                        ui.label("   Grid every");
+                        ui.add(egui::DragValue::new(&mut app.settings.grid_size).range(2.0..=5000.0).speed(1.0).suffix(" px"));
+                    });
+                }
+                ui.checkbox(&mut app.settings.snap, "Snap to guides, edges and grid");
+                let has_guides = app.tab().is_some_and(|t| !t.doc.guides.is_empty());
+                if ui.add_enabled(has_guides, egui::Button::new("Clear guides")).clicked() {
+                    app.edit("Clear guides", |d| {
+                        d.guides.clear();
+                        Ok(true)
+                    });
+                }
                 ui.checkbox(&mut app.show_right_panel, "Show side panel");
             });
             submenu(ui, "Help", |ui| {

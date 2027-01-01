@@ -278,6 +278,8 @@ struct ProjectFile {
     active: usize,
     layers: Vec<ProjectLayer>,
     has_selection: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    guides: Vec<crate::document::Guide>,
 }
 
 fn png_bytes(img: &RgbaImage) -> Result<Vec<u8>, IoError> {
@@ -321,6 +323,7 @@ pub fn save_project(doc: &Document, path: &Path) -> Result<(), IoError> {
             })
             .collect(),
         has_selection: doc.selection.is_some(),
+        guides: doc.guides.clone(),
     };
     // Encode layers in parallel before touching the disk.
     use rayon::prelude::*;
@@ -432,7 +435,8 @@ pub fn open_project(path: &Path) -> Result<Document, IoError> {
         None
     };
     let active = meta.active.min(layers.len() - 1);
-    let mut doc = Document { width: meta.width, height: meta.height, layers, active, selection };
+    let guides = meta.guides.iter().copied().filter(|g| g.at.is_finite() && g.at >= 0.0 && g.at <= if g.vertical { meta.width } else { meta.height } as f32).collect();
+    let mut doc = Document { width: meta.width, height: meta.height, layers, active, selection, guides };
     if doc.groups_ok().is_err() || doc.layers.iter().all(|l| l.is_group) {
         // a damaged group layout: keep every layer, drop the groups
         doc.layers.retain(|l| !l.is_group);

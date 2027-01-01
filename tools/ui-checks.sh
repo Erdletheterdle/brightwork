@@ -25,6 +25,7 @@ run shapes-overlap-via-menu  "vcircle;vstar;$LAYER;click=230,312;wait=10;move=40
 run drag-layer-into-group    "vcircle;vstar;layer;key=ctrl+g;drag=1260,197,1200,104"
 run drag-layer-out-to-bottom "vcircle;vstar;layer;key=ctrl+g;drag=1260,197,1200,104;drag=1260,135,1200,236"
 run align-star-top-right     "vstar;$MOVE;click=963,44;click=997,44"
+run rulers-guides-snap       "vstar;key=ctrl+r;drag=500,96,500,300;drag=100,300,420,300;$MOVE;drag=560,420,528,423"
 run brush-on-shape-warns     "vcircle;vstar;click=600,400"
 run brush-on-shape-undo      "vcircle;vstar;click=600,400;key=ctrl+z"
 rm -rf "$home"

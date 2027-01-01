@@ -28,20 +28,13 @@ fn modifiers(ctrl: bool, shift: bool) -> egui::Modifiers {
 }
 
 fn key_named(name: &str) -> Option<egui::Key> {
-    Some(match name {
-        "enter" => egui::Key::Enter,
-        "escape" | "esc" => egui::Key::Escape,
-        "delete" => egui::Key::Delete,
-        "backspace" => egui::Key::Backspace,
-        "tab" => egui::Key::Tab,
-        "z" => egui::Key::Z,
-        "g" => egui::Key::G,
-        "t" => egui::Key::T,
-        "a" => egui::Key::A,
-        "d" => egui::Key::D,
-        "j" => egui::Key::J,
-        _ => return None,
-    })
+    match name {
+        "esc" => Some(egui::Key::Escape),
+        n => egui::Key::from_name(n).or_else(|| egui::Key::from_name(&n.to_uppercase())).or_else(|| {
+            let mut c = n.chars();
+            c.next().and_then(|f| egui::Key::from_name(&(f.to_uppercase().collect::<String>() + c.as_str())))
+        }),
+    }
 }
 
 /// Input steps (positions in points, as the window's layout uses them):
@@ -99,6 +92,7 @@ pub fn from_env() -> Option<Shot> {
         let (k, v) = step.split_once('=').unwrap_or((step, ""));
         match input_frames(k, v) {
             Some(f) => input.extend(f),
+            None if matches!(k, "click" | "rclick" | "dclick" | "drag" | "key" | "type" | "wait" | "move") => eprintln!("shot: can't read step {step:?}"),
             None => script.push(step.to_string()),
         }
     }
