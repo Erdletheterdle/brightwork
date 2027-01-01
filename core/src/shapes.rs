@@ -72,7 +72,7 @@ fn finite(p: Pt) -> bool {
 }
 
 /// Rotates points by `angle_deg` (clockwise on screen) about `c`.
-fn rotator(c: Pt, angle_deg: f32) -> impl Fn(Pt) -> Pt {
+pub(crate) fn rotator(c: Pt, angle_deg: f32) -> impl Fn(Pt) -> Pt {
     let a = if angle_deg.is_finite() { angle_deg.to_radians() } else { 0.0 };
     let (s, co) = a.sin_cos();
     move |p: Pt| {
@@ -82,13 +82,13 @@ fn rotator(c: Pt, angle_deg: f32) -> impl Fn(Pt) -> Pt {
 }
 
 /// Segments needed for an arc of `sweep` radians and radius `r` to stay within ~0.05 px.
-fn arc_segments(r: f32, sweep: f32) -> usize {
+pub(crate) fn arc_segments(r: f32, sweep: f32) -> usize {
     let step = 2.0 * (0.1 / r.max(0.1)).sqrt();
     ((sweep / step).ceil() as usize).clamp(2, 4096)
 }
 
 /// The closed outline of a box-based shape, before rotation. `None` for Line/Arrow.
-fn closed_polygon_local(kind: &ShapeKind, p0: Pt, p1: Pt) -> Option<Vec<Pt>> {
+pub(crate) fn closed_polygon_local(kind: &ShapeKind, p0: Pt, p1: Pt) -> Option<Vec<Pt>> {
     let (x0, x1) = (p0.0.min(p1.0), p0.0.max(p1.0));
     let (y0, y1) = (p0.1.min(p1.1), p0.1.max(p1.1));
     let (cx, cy, rx, ry) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, (x1 - x0) / 2.0, (y1 - y0) / 2.0);
@@ -146,7 +146,7 @@ fn closed_polygon_local(kind: &ShapeKind, p0: Pt, p1: Pt) -> Option<Vec<Pt>> {
 }
 
 /// End points of a Line/Arrow after rotation about their midpoint.
-fn line_ends(p0: Pt, p1: Pt, angle_deg: f32) -> (Pt, Pt) {
+pub(crate) fn line_ends(p0: Pt, p1: Pt, angle_deg: f32) -> (Pt, Pt) {
     let rot = rotator(((p0.0 + p1.0) / 2.0, (p0.1 + p1.1) / 2.0), angle_deg);
     (rot(p0), rot(p1))
 }
@@ -164,7 +164,7 @@ fn arrow_head(a: Pt, b: Pt, head: f32) -> Option<(Pt, Pt, Pt, f32)> {
 }
 
 /// The filled outline of a Line/Arrow `width` px wide (butt ends).
-fn line_polygon(kind: &ShapeKind, a: Pt, b: Pt, width: f32) -> Vec<Pt> {
+pub(crate) fn line_polygon(kind: &ShapeKind, a: Pt, b: Pt, width: f32) -> Vec<Pt> {
     let head = match kind {
         ShapeKind::Arrow { head } => *head,
         _ => 0.0,

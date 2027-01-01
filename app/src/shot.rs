@@ -96,6 +96,30 @@ impl App {
                     "caf" => self.content_aware_fill(ctx),
                     "sheet" => self.sheet = true,
                     "menu" => self.menu_sheet = true,
+                    "pen" => {
+                        // a curvy closed shape on a vector layer, selected in the Pen tool's Edit mode
+                        use brightwork_core::vector::{Node, SubPath, VShape, VStroke, VectorLayer};
+                        if let Some(t) = self.tabs.get_mut(self.current) {
+                            let (w, h) = (t.doc.width as f32, t.doc.height as f32);
+                            let nodes = vec![
+                                Node::smooth((w * 0.3, h * 0.35), (w * 0.45, h * 0.2)),
+                                Node::corner((w * 0.75, h * 0.3)),
+                                Node::smooth((w * 0.65, h * 0.7), (w * 0.5, h * 0.8)),
+                                Node::corner((w * 0.25, h * 0.65)),
+                            ];
+                            let mut sh = VShape::new("Blob", vec![SubPath { nodes, closed: true }]);
+                            sh.fill = Some([250, 120, 40, 230]);
+                            sh.stroke = Some(VStroke::new([255, 255, 255, 255], 18.0));
+                            let before = t.doc.clone();
+                            let (iw, ih) = (t.doc.width, t.doc.height);
+                            t.doc.add_layer(brightwork_core::Layer::vector("Shape 1", VectorLayer { shapes: vec![sh] }, iw, ih));
+                            t.commit("Pen path", before);
+                            let id = t.doc.active_layer().id;
+                            t.pen = crate::pen::PenSelection { shape: Some((id, 0)), node: Some((0, 0)) };
+                        }
+                        self.tool = crate::tools::Tool::Pen;
+                        self.settings.pen_mode = crate::pen::PenMode::Edit;
+                    }
                     "star" => {
                         use brightwork_core::shapes::{draw, ShapeKind, ShapeStyle};
                         self.edit("Shape", |d| {

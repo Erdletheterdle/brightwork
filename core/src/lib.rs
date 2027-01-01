@@ -15,5 +15,6 @@ pub mod selection;
 pub mod shapes;
 pub mod text;
 pub mod transform;
+pub mod vector;
 
 pub use document::{Document, Layer, Rect};

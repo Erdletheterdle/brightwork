@@ -86,6 +86,8 @@ pub enum Interaction {
     Gradient { from: Vec2, to: Vec2 },
     Transform(Box<crate::freetransform::FreeTransform>),
     Shape { from: Vec2, to: Vec2 },
+    /// Pen tool: a vector path being drawn or edited.
+    Pen(Box<crate::pen::PenWork>),
 }
 
 fn checker(ctx: &egui::Context) -> egui::TextureId {
@@ -255,6 +257,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             painter.add(mk(Line::new(1.5, Color32::WHITE)));
         }
     }
+    if app.tool == Tool::Pen {
+        crate::pen::draw_overlay(tab, &painter, &tab.view, response.hover_pos());
+    }
     if let Some(hover) = response.hover_pos() {
         draw_cursor(app, &painter, hover, &ctx);
     }
@@ -267,6 +272,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 pub fn cancel_interaction(tab: &mut Tab) {
     match std::mem::replace(&mut tab.interaction, Interaction::None) {
         Interaction::Stroke(s) => s.cancel(tab),
+        Interaction::Pen(w) => crate::pen::cancel(tab, w),
         Interaction::Transform(ft) => {
             tab.interaction = Interaction::Transform(ft);
             crate::freetransform::cancel(tab);
@@ -560,10 +566,14 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
                     }
                     let kind = st.shape.clone();
                     let name = shape_name(&kind);
+                    // an editable vector shape on its own layer (the Pen tool's Edit mode reshapes it)
+                    let stroke = style.stroke.map(|(color, width)| brightwork_core::vector::VStroke { color, width, cap: brightwork_core::vector::LineCap::Butt, join: brightwork_core::vector::LineJoin::Miter });
+                    let mut shape = brightwork_core::vector::VShape::from_kind(&kind, (from.x, from.y), (to.x, to.y), 0.0, style.fill, stroke);
+                    shape.name = name.to_string();
                     app.edit("Shape", |d| {
-                        let mut img = RgbaImage::new(d.width, d.height);
-                        shapes::draw(&mut img, &kind, (from.x, from.y), (to.x, to.y), 0.0, &style);
-                        d.add_layer(brightwork_core::Layer::new(name, img));
+                        let vl = brightwork_core::vector::VectorLayer { shapes: vec![shape] };
+                        let (w, h) = (d.width, d.height);
+                        d.add_layer(brightwork_core::Layer::vector(name, vl, w, h));
                         Ok(true)
                     });
                 }
@@ -593,12 +603,21 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
                     if offset != (0, 0) {
                         let mut before = tab.doc.clone();
                         before.active_layer_mut().pixels = original;
+                        // a vector layer moves its shapes (stays sharp and editable)
+                        if let Some(vl) = tab.doc.active_layer_mut().vector.as_mut() {
+                            let (dx, dy) = (offset.0 as f32, offset.1 as f32);
+                            for sh in &mut vl.shapes {
+                                sh.transform(|q| (q.0 + dx, q.1 + dy));
+                            }
+                            tab.doc.active_layer_mut().render_vector();
+                        }
                         tab.commit("Move layer", before);
                     }
                 }
             }
         }
         Tool::Crop => crop_input(app, ctx, response, p),
+        Tool::Pen => crate::pen::input(app, ctx, response, p),
         Tool::Text => {
             if response.clicked() {
                 if app.layer_locked() {

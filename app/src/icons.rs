@@ -128,6 +128,19 @@ pub fn paint_tool(painter: &Painter, rect: Rect, tool: Tool, color: Color32) {
             painter.rect_stroke(Rect::from_min_max(p(r, 0.05, 0.3), p(r, 0.6, 0.95)), 1.0, s, egui::StrokeKind::Middle);
             painter.circle_stroke(p(r, 0.62, 0.38), r.width() * 0.32, s);
         }
+        Tool::Pen => {
+            // a curve with two square points and a handle
+            let a = p(r, 0.08, 0.85);
+            let b = p(r, 0.92, 0.3);
+            let c1 = p(r, 0.2, 0.15);
+            let c2 = p(r, 0.55, 0.95);
+            painter.add(egui::epaint::CubicBezierShape::from_points_stroke([a, c1, c2, b], false, Color32::TRANSPARENT, s));
+            let sq = r.width() * 0.14;
+            painter.rect_filled(Rect::from_center_size(a, vec2(sq, sq)), 0.0, color);
+            painter.rect_filled(Rect::from_center_size(b, vec2(sq, sq)), 0.0, color);
+            painter.line_segment([a, c1], Stroke::new(w * 0.6, color));
+            painter.circle_filled(c1, sq * 0.45, color);
+        }
         Tool::Heal => {
             // a plaster: rounded bar at 45° with a pad and dots
             let c = r.center();

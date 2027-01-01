@@ -37,6 +37,8 @@ pub struct Tab {
     pub edit_mask: bool,
     /// A layer property being dragged (opacity): the document before, committed when the drag ends.
     pub pending: Option<(String, Document)>,
+    /// Pen tool: the selected vector shape and point.
+    pub pen: crate::pen::PenSelection,
 }
 
 impl Tab {
@@ -57,6 +59,7 @@ impl Tab {
             autosaved: 0,
             outline: None,
             pending: None,
+            pen: Default::default(),
             edit_mask: false,
         }
     }
@@ -281,6 +284,7 @@ impl App {
             ("TGA", &["tga"]),
             ("QOI", &["qoi"]),
             ("Icon", &["ico"]),
+            ("SVG (shapes stay sharp)", &["svg"]),
         ];
         if let Some(p) = crate::platform::pick_save(self.last_dir.as_ref(), &format!("{stem}.png"), filters) {
             self.export_to(ctx, p);
@@ -380,7 +384,9 @@ impl App {
             if let Some((g, layer)) = tab.preview.take() {
                 if g == generation {
                     let before = tab.doc.clone();
-                    tab.doc.active_layer_mut().pixels = layer;
+                    let l = tab.doc.active_layer_mut();
+                    l.pixels = layer;
+                    l.vector = None; // filtered pixels: no longer drawn from shapes
                     tab.commit(effect.name(), before);
                     return;
                 }

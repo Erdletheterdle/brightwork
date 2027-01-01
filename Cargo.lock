@@ -606,6 +606,7 @@ dependencies = [
  "epaint_default_fonts",
  "image",
  "rayon",
+ "roxmltree",
  "serde",
  "serde_json",
  "zip",

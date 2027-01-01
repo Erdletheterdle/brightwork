@@ -22,12 +22,13 @@ pub enum Tool {
     Fill,
     Gradient,
     Shape,
+    Pen,
     Eyedropper,
     Text,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 17] = [
+    pub const ALL: [Tool; 18] = [
         Tool::Hand,
         Tool::Move,
         Tool::RectSelect,
@@ -43,6 +44,7 @@ impl Tool {
         Tool::Fill,
         Tool::Gradient,
         Tool::Shape,
+        Tool::Pen,
         Tool::Eyedropper,
         Tool::Text,
     ];
@@ -64,6 +66,7 @@ impl Tool {
             Tool::Fill => "Fill",
             Tool::Gradient => "Gradient",
             Tool::Shape => "Shapes",
+            Tool::Pen => "Pen (editable paths)",
             Tool::Eyedropper => "Eyedropper",
             Tool::Text => "Text",
         }
@@ -87,6 +90,7 @@ impl Tool {
             Tool::Fill => Key::G,
             Tool::Gradient => Key::D,
             Tool::Shape => Key::U,
+            Tool::Pen => Key::P,
             Tool::Eyedropper => Key::I,
             Tool::Text => Key::T,
         })
@@ -128,6 +132,7 @@ pub struct Settings {
     pub shape_fill: bool,
     pub shape_stroke: bool,
     pub shape_stroke_width: f32,
+    pub pen_mode: crate::pen::PenMode,
     pub retouch_mode: RetouchMode,
     /// Settings for each retouch mode (index = RetouchMode as usize).
     pub retouch: [RetouchKind; 6],
@@ -166,6 +171,7 @@ impl Default for Settings {
             shape_fill: true,
             shape_stroke: false,
             shape_stroke_width: 6.0,
+            pen_mode: crate::pen::PenMode::Draw,
             retouch_mode: RetouchMode::Dodge,
             retouch: [RetouchKind::dodge(), RetouchKind::burn(), RetouchKind::sponge(), RetouchKind::smudge(), RetouchKind::blur(), RetouchKind::sharpen()],
             retouch_size: 60.0,

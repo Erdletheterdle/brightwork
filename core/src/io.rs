@@ -15,7 +15,7 @@ pub const PROJECT_EXT: &str = "bwork";
 
 /// What can be opened, for file dialogs.
 pub const OPEN_EXTS: &[&str] =
-    &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif", "ico", "tga", "qoi", "pnm", "ppm", "pgm", "exr", "hdr", "dds", "avif", PROJECT_EXT];
+    &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif", "ico", "tga", "qoi", "pnm", "ppm", "pgm", "exr", "hdr", "dds", "avif", "svg", PROJECT_EXT];
 /// What can be exported.
 pub const SAVE_EXTS: &[&str] = &["png", "jpg", "webp", "bmp", "tif", "gif", "tga", "ico", "qoi"];
 
@@ -71,6 +71,9 @@ fn decode<R: std::io::BufRead + Seek>(reader: ImageReader<R>) -> Result<RgbaImag
 pub fn open(path: &Path) -> Result<Document, IoError> {
     if ext_of(path) == PROJECT_EXT {
         return open_project(path);
+    }
+    if ext_of(path) == "svg" {
+        return open_svg(path);
     }
     let file = File::open(path).map_err(|e| err("Couldn't open the file", e))?;
     let mut reader = ImageReader::new(BufReader::new(file)).with_guessed_format().map_err(|e| err("Couldn't read the file", e))?;
@@ -161,8 +164,78 @@ pub fn export(doc: &Document, path: &Path, opts: &ExportOptions) -> Result<(), I
     if ext == PROJECT_EXT {
         return save_project(doc, path);
     }
+    if ext == "svg" {
+        let svg = to_svg(doc)?;
+        return write_atomically(path, |w| w.write_all(svg.as_bytes()).map_err(|e| err("Couldn't write the file", e)));
+    }
     let img = doc.composite();
     write_atomically(path, |w| encode(&img, &ext, opts, w))
+}
+
+/// Open an SVG: its shapes become one vector layer (editable with the Pen tool) on a transparent canvas.
+fn open_svg(path: &Path) -> Result<Document, IoError> {
+    let text = std::fs::read_to_string(path).map_err(|e| err("Couldn't open the file", e))?;
+    let (layer, (w, h)) = crate::vector::from_svg(&text).map_err(|e| IoError(format!("Couldn't read this SVG: {e}")))?;
+    let (w, h) = ((w.ceil() as u32).clamp(1, 20000), (h.ceil() as u32).clamp(1, 20000));
+    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Drawing");
+    let mut doc = Document::new(w, h, [0, 0, 0, 0]).map_err(|e| IoError(e.to_string()))?;
+    doc.layers[0] = crate::Layer::vector(name, layer, w, h);
+    Ok(doc)
+}
+
+/// A layer SVG can show exactly as shapes: visible vector layer, normal blending, no mask/styles/clipping.
+fn plain_vector(l: &crate::Layer) -> bool {
+    l.vector.is_some() && l.blend == BlendMode::Normal && (l.mask.is_none() || !l.mask_enabled) && !l.has_effects() && !l.clip
+}
+
+/// The picture as SVG. Vector layers on top stay as sharp, editable shapes; everything from the bottom
+/// up to the last layer that SVG can't show exactly (photos, adjustments, blend modes, styles) is
+/// flattened into one embedded PNG underneath them.
+fn to_svg(doc: &Document) -> Result<String, IoError> {
+    let visible: Vec<usize> = (0..doc.layers.len()).filter(|&i| doc.layers[i].visible).collect();
+    let cut = visible.iter().rev().find(|&&i| !plain_vector(&doc.layers[i])).copied();
+    let mut shapes = crate::vector::VectorLayer::default();
+    for &i in &visible {
+        if cut.is_some_and(|c| i <= c) {
+            continue;
+        }
+        let l = &doc.layers[i];
+        for sh in &l.vector.as_ref().expect("plain vector layer").shapes {
+            let mut sh = sh.clone();
+            sh.opacity *= l.opacity;
+            shapes.shapes.push(sh);
+        }
+    }
+    let mut svg = crate::vector::to_svg(&shapes, doc.width, doc.height);
+    if let Some(c) = cut {
+        let mut below = doc.clone();
+        below.layers.truncate(c + 1);
+        let img = below.composite();
+        let mut png = Vec::new();
+        image::ImageEncoder::write_image(image::codecs::png::PngEncoder::new(&mut png), img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgba8)
+            .map_err(|e| err("Couldn't make the SVG", e))?;
+        let tag = format!(
+            "<image x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" href=\"data:image/png;base64,{}\"/>",
+            doc.width,
+            doc.height,
+            base64(&png)
+        );
+        let open_end = svg.find("<svg").and_then(|a| svg[a..].find('>').map(|b| a + b + 1)).ok_or_else(|| IoError("Couldn't make the SVG.".into()))?;
+        svg.insert_str(open_end, &tag);
+    }
+    Ok(svg)
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            out.push(if i <= c.len() { T[(n >> shift & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
 }
 
 #[derive(Serialize, Deserialize)]
@@ -181,6 +254,9 @@ struct ProjectLayer {
     clip: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     effects: Vec<crate::effects::EffectEntry>,
+    /// Vector shapes (the layer PNG is still written, so older versions see the pixels).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vector: Option<crate::vector::VectorLayer>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -227,6 +303,7 @@ pub fn save_project(doc: &Document, path: &Path) -> Result<(), IoError> {
                 adjustment: l.adjustment.clone(),
                 clip: l.clip,
                 effects: l.effects.clone(),
+                vector: l.vector.clone(),
             })
             .collect(),
         has_selection: doc.selection.is_some(),
@@ -306,6 +383,10 @@ pub fn open_project(path: &Path) -> Result<Document, IoError> {
         };
         layer.clip = pl.clip;
         layer.effects = pl.effects.clone();
+        if let Some(v) = &pl.vector {
+            layer.vector = Some(v.clone());
+            layer.render_vector();
+        }
         layer.opacity = pl.opacity.clamp(0.0, 1.0);
         layer.blend = pl.blend;
         layer.visible = pl.visible;
@@ -348,6 +429,35 @@ mod tests {
         assert!(doc.layers.iter().all(|l| !l.is_adjustment() && !l.clip));
         let expected = image::open(dir.join("v1-composite.png")).unwrap().into_rgba8();
         assert_eq!(doc.composite(), expected);
+    }
+
+    #[test]
+    fn svg_export_keeps_shapes_and_embeds_the_photo_and_reopens() {
+        use crate::vector::{VShape, VectorLayer};
+        assert_eq!(base64(b"Man"), "TWFu");
+        assert_eq!(base64(b"Ma"), "TWE=");
+        assert_eq!(base64(b"M"), "TQ==");
+        let dir = std::env::temp_dir().join(format!("bw-svg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut doc = Document::new(64, 48, [200, 30, 30, 255]).unwrap();
+        let sq = VShape::from_polygon(&[(8.0, 8.0), (40.0, 8.0), (40.0, 40.0), (8.0, 40.0)], true);
+        doc.add_layer(crate::Layer::vector("shapes", VectorLayer { shapes: vec![sq] }, 64, 48));
+        let p = dir.join("t.svg");
+        export(&doc, &p, &ExportOptions::default()).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("data:image/png;base64,"), "photo layer embedded");
+        assert!(text.contains("<path"), "shape kept as a path");
+        let back = open(&p).unwrap();
+        assert_eq!((back.width, back.height), (64, 48));
+        let v = back.layers[0].vector.as_ref().expect("reopened as a vector layer");
+        assert_eq!(v.shapes.len(), 1);
+        // project round trip keeps the shapes
+        let proj = dir.join("t.bwork");
+        save_project(&doc, &proj).unwrap();
+        let again = open(&proj).unwrap();
+        assert_eq!(again.layers[1].vector, doc.layers[1].vector);
+        assert_eq!(again.layers[1].pixels.get_pixel(20, 20), doc.layers[1].pixels.get_pixel(20, 20));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

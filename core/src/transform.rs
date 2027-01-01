@@ -73,8 +73,10 @@ fn resize_gray(m: &GrayImage, w: u32, h: u32) -> GrayImage {
 
 pub fn resize(doc: &mut Document, w: u32, h: u32, how: Resample) -> Result<(), DocError> {
     check_size(w, h)?;
+    let (sx, sy) = (w as f32 / doc.width as f32, h as f32 / doc.height as f32);
     for l in &mut doc.layers {
-        if !l.is_adjustment() {
+        if l.map_vector(|(x, y)| (x * sx, y * sy), (sx * sy).sqrt(), w, h) {
+        } else if !l.is_adjustment() {
             l.pixels = Arc::new(resize_rgba(&l.pixels, w, h, how));
         }
         if let Some(m) = &l.mask {
@@ -109,7 +111,8 @@ pub fn canvas_size(doc: &mut Document, w: u32, h: u32, anchor: Anchor, fill: [u8
     };
     let (dx, dy) = (off(doc.width, w, anchor.0), off(doc.height, h, anchor.1));
     for (i, l) in doc.layers.iter_mut().enumerate() {
-        if !l.is_adjustment() {
+        if l.map_vector(|(x, y)| (x + dx as f32, y + dy as f32), 1.0, w, h) {
+        } else if !l.is_adjustment() {
             let bg = if i == 0 { fill } else { [0, 0, 0, 0] };
             let mut out = RgbaImage::from_pixel(w, h, Rgba(bg));
             imageops::replace(&mut out, l.pixels.as_ref(), dx, dy);
@@ -135,7 +138,8 @@ pub fn crop(doc: &mut Document, r: Rect) -> Result<(), DocError> {
     let r = r.intersect(&doc.bounds());
     check_size(r.w, r.h)?;
     for l in &mut doc.layers {
-        if !l.is_adjustment() {
+        if l.map_vector(|(x, y)| (x - r.x as f32, y - r.y as f32), 1.0, r.w, r.h) {
+        } else if !l.is_adjustment() {
             l.pixels = Arc::new(imageops::crop_imm(l.pixels.as_ref(), r.x, r.y, r.w, r.h).to_image());
         }
         if let Some(m) = &l.mask {
@@ -167,9 +171,23 @@ fn turn_buf<P: image::Pixel + 'static>(img: &ImageBuffer<P, Vec<P::Subpixel>>, t
     }
 }
 
+/// Where a point goes when a w×h picture is turned or flipped.
+fn turn_point(t: Turn, w: f32, h: f32) -> impl Fn((f32, f32)) -> (f32, f32) {
+    move |(x, y)| match t {
+        Turn::Cw90 => (h - y, x),
+        Turn::Ccw90 => (y, w - x),
+        Turn::Half => (w - x, h - y),
+        Turn::FlipH => (w - x, y),
+        Turn::FlipV => (x, h - y),
+    }
+}
+
 pub fn turn(doc: &mut Document, t: Turn) {
+    let (w0, h0) = (doc.width as f32, doc.height as f32);
+    let (nw, nh) = if matches!(t, Turn::Cw90 | Turn::Ccw90) { (doc.height, doc.width) } else { (doc.width, doc.height) };
     for l in &mut doc.layers {
-        if !l.is_adjustment() {
+        if l.map_vector(turn_point(t, w0, h0), 1.0, nw, nh) {
+        } else if !l.is_adjustment() {
             l.pixels = Arc::new(turn_buf(l.pixels.as_ref(), t));
         }
         if let Some(m) = &l.mask {
@@ -187,6 +205,15 @@ pub fn turn_layer(doc: &mut Document, t: Turn) {
     let (w, h) = (doc.width, doc.height);
     let l = doc.active_layer_mut();
     if l.is_adjustment() {
+        return;
+    }
+    if l.vector.is_some() {
+        // turn about the canvas centre, then re-centre like the pixels below
+        let (fw, fh) = (w as f32, h as f32);
+        let turned_size = if matches!(t, Turn::Cw90 | Turn::Ccw90) { (fh, fw) } else { (fw, fh) };
+        let (dx, dy) = ((fw - turned_size.0) / 2.0, (fh - turned_size.1) / 2.0);
+        let tp = turn_point(t, fw, fh);
+        l.map_vector(|p| { let q = tp(p); (q.0 + dx, q.1 + dy) }, 1.0, w, h);
         return;
     }
     let turned = turn_buf(l.pixels.as_ref(), t);
@@ -259,8 +286,10 @@ pub fn rotate(doc: &mut Document, degrees: f32, expand: bool, fill: [u8; 4]) -> 
         (doc.width, doc.height)
     };
     check_size(w, h)?;
+    let (scx, scy, dcx, dcy) = (w0 / 2.0, h0 / 2.0, w as f32 / 2.0, h as f32 / 2.0);
     for (i, l) in doc.layers.iter_mut().enumerate() {
-        if !l.is_adjustment() {
+        if l.map_vector(|(x, y)| (c * (x - scx) - s * (y - scy) + dcx, s * (x - scx) + c * (y - scy) + dcy), 1.0, w, h) {
+        } else if !l.is_adjustment() {
             l.pixels = Arc::new(rotate_rgba(&l.pixels, degrees, w, h, (i == 0).then_some(fill)));
         }
         l.mask = None;
@@ -275,7 +304,7 @@ pub fn rotate(doc: &mut Document, degrees: f32, expand: bool, fill: [u8; 4]) -> 
 pub fn offset_layer(doc: &mut Document, dx: i64, dy: i64) {
     let (w, h) = (doc.width, doc.height);
     let l = doc.active_layer_mut();
-    if l.is_adjustment() {
+    if l.is_adjustment() || l.map_vector(|(x, y)| (x + dx as f32, y + dy as f32), 1.0, w, h) {
         return;
     }
     let mut out = RgbaImage::new(w, h);
@@ -304,6 +333,14 @@ impl Placement {
         let (hw, hh) = (from.w as f32 / 2.0 * self.sx, from.h as f32 / 2.0 * self.sy);
         let (s, c) = self.angle_deg.to_radians().sin_cos();
         [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)].map(|(x, y)| (self.cx + x * c - y * s, self.cy + x * s + y * c))
+    }
+
+    /// Where a canvas point inside `from` ends up.
+    pub fn map(&self, from: Rect, (x, y): (f32, f32)) -> (f32, f32) {
+        let (fcx, fcy) = (from.x as f32 + from.w as f32 / 2.0, from.y as f32 + from.h as f32 / 2.0);
+        let (lx, ly) = ((x - fcx) * self.sx, (y - fcy) * self.sy);
+        let (s, c) = self.angle_deg.to_radians().sin_cos();
+        (self.cx + lx * c - ly * s, self.cy + lx * s + ly * c)
     }
 
     pub fn is_identity(&self, from: Rect) -> bool {
@@ -389,6 +426,11 @@ pub fn free_transform(doc: &mut Document, from: Rect, p: &Placement) {
     if l.is_adjustment() {
         return;
     }
+    // a whole vector layer transforms its shapes (stays sharp); with a selection it becomes pixels
+    if sel.is_none() && l.map_vector(|q| p.map(from, q), (p.sx.abs() * p.sy.abs()).sqrt(), w, h) {
+        return;
+    }
+    l.vector = None;
     let (moving, mut rest) = lift(&l.pixels, sel.as_deref());
     let placed = place(&moving, from, p, w, h);
     for (r, t) in rest.pixels_mut().zip(placed.pixels()) {
@@ -406,6 +448,28 @@ pub fn free_transform(doc: &mut Document, from: Rect, p: &Placement) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vector_layers_stay_vector_through_transforms() {
+        use crate::vector::{VShape, VectorLayer};
+        let mut d = Document::new(100, 50, [255, 255, 255, 255]).unwrap();
+        let sq = VShape::from_polygon(&[(10.0, 10.0), (30.0, 10.0), (30.0, 30.0), (10.0, 30.0)], true);
+        d.add_layer(crate::Layer::vector("v", VectorLayer { shapes: vec![sq] }, 100, 50));
+        resize(&mut d, 200, 100, Resample::Bilinear).unwrap();
+        turn(&mut d, Turn::Cw90);
+        crop(&mut d, Rect::new(0, 0, 100, 150)).unwrap();
+        let l = &d.layers[1];
+        let v = l.vector.as_ref().expect("still a vector layer");
+        let b = v.shapes[0].path_bounds().unwrap();
+        // the square (10..30 → 20..60 after ×2) turned clockwise on a 200×100 picture: x = 100 - y, y = x
+        assert!((b.0 - 40.0).abs() < 0.01 && (b.1 - 20.0).abs() < 0.01 && (b.2 - 80.0).abs() < 0.01 && (b.3 - 60.0).abs() < 0.01, "{b:?}");
+        assert_eq!((l.pixels.width(), l.pixels.height()), (100, 150));
+        assert_eq!(l.pixels.get_pixel(60, 40).0[3], 255);
+        assert_eq!(l.pixels.get_pixel(20, 40).0[3], 0);
+        // painting turns it into pixels
+        d.layers[1].pixels_mut();
+        assert!(d.layers[1].vector.is_none());
+    }
 
     #[test]
     fn free_transform_moves_scales_and_rotates() {

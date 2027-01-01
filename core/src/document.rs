@@ -117,6 +117,9 @@ pub struct Layer {
     pub clip: bool,
     /// Layer styles (shadow, glow, outline…), drawn live around the layer's pixels.
     pub effects: Vec<EffectEntry>,
+    /// Vector shapes: the layer's pixels are drawn from these, so they stay sharp and editable.
+    /// Painting on the pixels directly turns the layer into an ordinary one.
+    pub vector: Option<crate::vector::VectorLayer>,
 }
 
 impl Layer {
@@ -134,7 +137,37 @@ impl Layer {
             adjustment: None,
             clip: false,
             effects: vec![],
+            vector: None,
         }
+    }
+
+    /// A vector layer of the given canvas size, drawn from `shapes`.
+    pub fn vector(name: impl Into<String>, shapes: crate::vector::VectorLayer, w: u32, h: u32) -> Self {
+        let mut l = Layer::new(name, crate::vector::render(&shapes, w, h));
+        l.vector = Some(shapes);
+        l
+    }
+
+    /// Redraw a vector layer's pixels from its shapes (at the current pixel size).
+    pub fn render_vector(&mut self) {
+        if let Some(v) = &self.vector {
+            let (w, h) = (self.pixels.width(), self.pixels.height());
+            self.pixels = Arc::new(crate::vector::render(v, w, h));
+        }
+    }
+
+    /// Move/scale/rotate a vector layer's shapes with `f`, scaling stroke widths by `stroke_scale`,
+    /// and redraw it at `w`×`h`. Returns false for ordinary layers.
+    pub fn map_vector(&mut self, f: impl Fn((f32, f32)) -> (f32, f32), stroke_scale: f32, w: u32, h: u32) -> bool {
+        let Some(v) = &mut self.vector else { return false };
+        for sh in &mut v.shapes {
+            sh.transform(&f);
+            if let Some(st) = &mut sh.stroke {
+                st.width *= stroke_scale;
+            }
+        }
+        self.pixels = Arc::new(crate::vector::render(v, w, h));
+        true
     }
 
     pub fn has_effects(&self) -> bool {
@@ -182,7 +215,9 @@ impl Layer {
     }
 
     /// Writable pixels; copies them first if an undo snapshot still shares them.
+    /// Pixels to paint on. A vector layer stops being one: its shapes are dropped and the pixels kept.
     pub fn pixels_mut(&mut self) -> &mut RgbaImage {
+        self.vector = None;
         Arc::make_mut(&mut self.pixels)
     }
 

@@ -564,7 +564,7 @@ fn curve_editor(ui: &mut egui::Ui, c: &mut adjust::Curves, touch: bool) -> bool 
     changed
 }
 
-/// Set each frame: phone-sized window, so dialogs become full-width panels at the bottom.
+// Set each frame: phone-sized window, so dialogs become full-width panels at the bottom.
 thread_local! {
     pub static LAST_SCREEN: std::cell::Cell<egui::Vec2> = const { std::cell::Cell::new(egui::Vec2::new(400.0, 800.0)) };
 }
@@ -1226,7 +1226,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 let size = vec2(110.0, if touch { 52.0 } else { 28.0 });
                 let mut pick = None;
                 ui.horizontal_wrapped(|ui| {
-                    for (label, ext) in [("PNG", "png"), ("JPEG", "jpg"), ("WebP", "webp")] {
+                    for (label, ext) in [("PNG", "png"), ("JPEG", "jpg"), ("WebP", "webp"), ("SVG", "svg")] {
                         if ui.add(egui::Button::new(label).min_size(size)).clicked() {
                             pick = Some(ext);
                         }

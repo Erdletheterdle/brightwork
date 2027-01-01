@@ -199,6 +199,23 @@ fn checks(dir: &Path) -> Vec<(&'static str, Box<dyn FnOnce() -> Check>)> {
             let _ = doc.composite();
             Ok(format!("composited 6 styles in {:?}", t.elapsed()))
         })),
+        ("vector shapes, SVG", Box::new({
+            let dir = dir.to_path_buf();
+            move || {
+            use brightwork_core::vector::{self, VShape, VectorLayer};
+            let mut doc = Document::from_image(photo(300, 200), "p").map_err(|e| e.to_string())?;
+            let star = VShape::from_kind(&brightwork_core::shapes::ShapeKind::Star { points: 5, inner: 0.4 }, (20.0, 20.0), (180.0, 180.0), 0.0, Some([0, 0, 255, 255]), Some(vector::VStroke::new([255, 255, 255, 255], 6.0)));
+            doc.add_layer(Layer::vector("v", VectorLayer { shapes: vec![star] }, 300, 200));
+            transform::resize(&mut doc, 600, 400, transform::Resample::Bilinear).map_err(|e| e.to_string())?;
+            ensure(doc.layers[1].vector.is_some(), "resizing lost the shapes")?;
+            let p = dir.join("selftest.svg");
+            let t = Instant::now();
+            io::export(&doc, &p, &io::ExportOptions::default()).map_err(|e| e.to_string())?;
+            let back = io::open(&p).map_err(|e| e.to_string())?;
+            ensure(back.layers[0].vector.as_ref().is_some_and(|v| v.shapes.len() == 1), "SVG didn't reopen with its shape")?;
+            let _ = std::fs::remove_file(&p);
+            Ok(format!("star kept through resize; SVG out and back in {:?}", t.elapsed()))
+        }})),
         ("select colour range", Box::new(|| {
             let img = photo(300, 200);
             let c = img.get_pixel(150, 100).0;

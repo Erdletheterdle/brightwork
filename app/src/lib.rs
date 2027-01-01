@@ -8,6 +8,7 @@ mod freetransform;
 mod icons;
 mod jobs;
 mod panels;
+mod pen;
 mod platform;
 mod recovery;
 mod selftest;

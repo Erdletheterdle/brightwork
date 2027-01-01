@@ -505,6 +505,10 @@ fn tool_options(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     ui.label(RichText::new(app.tool.name()).strong());
+    if app.tool == Tool::Pen {
+        crate::pen::options(app, ui);
+        return;
+    }
     let s = &mut app.settings;
     match app.tool {
         Tool::Brush => brush_sliders(ui, &mut s.brush),
@@ -670,6 +674,7 @@ fn tool_options(app: &mut App, ui: &mut egui::Ui) {
         Tool::Move => {
             ui.label("Drag to move the active layer.");
         }
+        Tool::Pen => {}
         Tool::Hand => {
             ui.label("Drag to pan. Pinch or scroll to zoom.");
         }
@@ -786,7 +791,12 @@ pub fn compact_top_bar(app: &mut App, ui: &mut egui::Ui) {
 pub fn compact_options(app: &mut App, ui: &mut egui::Ui) {
     egui::Panel::bottom("tooloptions").show(ui, |ui| {
         egui::ScrollArea::horizontal().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-            ui.horizontal(|ui| tool_options(app, ui));
+            ui.horizontal(|ui| {
+                // the colour lives here on a phone (the tool grid is full)
+                ui.spacing_mut().interact_size = vec2(40.0, 40.0);
+                ui.color_edit_button_srgba_unmultiplied(&mut app.primary);
+                tool_options(app, ui);
+            });
         });
     });
 }
@@ -797,7 +807,7 @@ pub fn tool_strip(app: &mut App, ui: &mut egui::Ui) {
     let gap = 3.0;
     let width = ui.ctx().content_rect().width() - 12.0;
     let side = ((width - gap * (COLS as f32 - 1.0)) / COLS as f32).min(60.0).floor();
-    let rows = (Tool::ALL.len() + 1).div_ceil(COLS);
+    let rows = Tool::ALL.len().div_ceil(COLS);
     let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(6, 6));
     egui::Panel::bottom("tools").resizable(false).frame(frame).exact_size(side * rows as f32 + gap * (rows as f32 - 1.0) + 12.0).show(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(gap, gap);
@@ -820,9 +830,6 @@ pub fn tool_strip(app: &mut App, ui: &mut egui::Ui) {
                         }
                         app.tool = t;
                     }
-                } else if i == n {
-                    ui.spacing_mut().interact_size = vec2(side - 6.0, side - 6.0);
-                    ui.color_edit_button_srgba_unmultiplied(&mut app.primary);
                 } else {
                     ui.allocate_exact_size(vec2(side, side), Sense::hover());
                 }
@@ -930,6 +937,7 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
         let active = i == tab.doc.active;
         let layer = &tab.doc.layers[i];
         let (visible, locked, name, has_mask, is_adj, clip, fx) = (layer.visible, layer.locked, layer.name.clone(), layer.mask.is_some(), layer.is_adjustment(), layer.clip, layer.has_effects());
+        let is_vec = layer.vector.is_some();
         ui.horizontal(|ui| {
             ui.set_min_height(row_h);
             if ui.add(egui::Button::new(if visible { "👁" } else { "–" }).min_size(vec2(row_h, row_h)).selected(visible)).on_hover_text("Show or hide").clicked() {
@@ -946,7 +954,7 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
                     t.commit(if locked { "Unlock layer" } else { "Lock layer" }, before);
                 }));
             }
-            let label = format!("{}{}{name}{}", if clip { "↳ " } else { "" }, if is_adj { "◐ " } else { "" }, if has_mask && !is_adj { "  ▣" } else { "" }) + if fx { "  fx" } else { "" };
+            let label = format!("{}{}{name}{}", if clip { "↳ " } else { "" }, if is_adj { "◐ " } else if is_vec { "◇ " } else { "" }, if has_mask && !is_adj { "  ▣" } else { "" }) + if fx { "  fx" } else { "" };
             let resp = ui.add_sized(vec2(ui.available_width(), row_h), egui::Button::selectable(active, label));
             if resp.clicked() {
                 tab.doc.active = i;
