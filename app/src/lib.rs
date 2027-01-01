@@ -6,7 +6,7 @@ mod dialogs;
 mod display;
 mod freetransform;
 mod icons;
-#[cfg(not(target_os = "android"))]
+#[cfg_attr(target_os = "android", allow(dead_code))]
 mod instance;
 mod jobs;
 mod panels;
