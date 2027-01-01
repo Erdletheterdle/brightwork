@@ -412,6 +412,7 @@ fn checks(dir: &Path) -> Vec<(&'static str, Box<dyn FnOnce() -> Check>)> {
                 ensure(sent, "the running copy didn't take the file")?;
                 let got = got.map_err(|_| "no file arrived")?;
                 ensure(got.file_name() == pic.file_name(), &format!("wrong file arrived: {}", got.display()))?;
+                ensure(!got.to_string_lossy().starts_with("\\\\?\\"), &format!("path came with a \\\\?\\ prefix: {}", got.display()))?;
                 // a stale port file (after a crash) just means: start normally
                 ensure(!crate::instance::hand_off(&[]), "handed off nothing")?;
                 // the Windows entries point at the program and only offer pictures

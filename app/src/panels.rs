@@ -808,9 +808,11 @@ fn tool_options(app: &mut App, ui: &mut egui::Ui) {
             if !app.compact {
                 let several = app.tab().is_some_and(|t| t.doc.picks().len() > 1);
                 let has_sel = app.tab().is_some_and(|t| t.doc.selection.is_some());
-                ui.label(if several { "Drag to move the picked layers." } else { "Drag to move the active layer." });
+                // (fixed widths, so the buttons don't jump around as the wording changes)
+                let h = ui.spacing().interact_size.y;
+                ui.add_sized([210.0, h], egui::Label::new(if several { "Drag to move the picked layers." } else { "Drag to move the active layer." }));
                 ui.separator();
-                ui.label(if has_sel { "Line up with the selection:" } else if several { "Line them up with each other:" } else { "Line up with the canvas:" });
+                ui.add_sized([190.0, h], egui::Label::new(if has_sel { "Line up with the selection:" } else if several { "Line them up with each other:" } else { "Line up with the canvas:" }));
             }
             align_buttons(app, ui);
         }

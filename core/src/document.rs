@@ -701,6 +701,14 @@ impl Document {
         out
     }
 
+    /// Forget a multi-pick that no longer counts (the active layer moved elsewhere), so it can't
+    /// quietly come back later when the active layer happens to return to one of them.
+    pub fn tidy_picks(&mut self) {
+        if self.picks().len() < 2 {
+            self.picked.clear();
+        }
+    }
+
     /// Is layer `i` one of several picked layers (or the active one)?
     pub fn is_picked(&self, i: usize) -> bool {
         i == self.active || (self.picked.contains(&self.layers[self.active].id) && self.picked.contains(&self.layers[i].id))
@@ -1213,8 +1221,11 @@ mod tests {
         // picking another way (e.g. a new layer becoming active) ends the multi-pick
         d.active = 2;
         assert_eq!(d.picks(), vec![2]);
+        d.tidy_picks(); // (every edit does this)
         d.active = 3;
-        assert_eq!(d.picks(), vec![1, 3], "coming back to a picked layer keeps the set");
+        assert_eq!(d.picks(), vec![3], "an ended multi-pick doesn't come back");
+        d.pick_only(1);
+        d.toggle_pick(3);
         // Ctrl-click the active one again takes it out
         d.toggle_pick(3);
         assert_eq!(d.picks(), vec![1]);

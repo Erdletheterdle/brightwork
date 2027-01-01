@@ -39,7 +39,7 @@ fn key_named(name: &str) -> Option<egui::Key> {
 
 /// Input steps (positions in points, as the window's layout uses them):
 /// `move=x,y` `click=x,y` `ctrlclick=x,y` `shiftclick=x,y` `rclick=x,y` `dclick=x,y` `drag=x1,y1,x2,y2`
-/// `key=ctrl+shift+g` `type=words` `wait=frames`
+/// `scroll=x,y,dy` `key=ctrl+shift+g` `type=words` `wait=frames`
 fn input_frames(k: &str, v: &str) -> Option<Vec<Vec<egui::Event>>> {
     use egui::{Event, PointerButton, Pos2};
     // Ctrl or Shift held down through the click (egui reads held keys from ModifiersChanged)
@@ -76,6 +76,28 @@ fn input_frames(k: &str, v: &str) -> Option<Vec<Vec<egui::Event>>> {
             let ev = |down| Event::Key { key, physical_key: None, pressed: down, repeat: false, modifiers: m };
             vec![vec![ev(true)], vec![ev(false)], vec![], vec![]]
         }
+        "scroll" => {
+            // mouse wheel at x,y: positive dy scrolls the content up (shows what's further down)
+            let n = nums(v);
+            let p = Pos2::new(*n.first()?, *n.get(1)?);
+            let wheel = |phase| Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -n.get(2).copied().unwrap_or(200.0)),
+                phase,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: Default::default(),
+            };
+            // sent like a trackpad (start, move, end) so egui applies it at once instead of easing it in
+            let mut start = wheel(egui::TouchPhase::Start);
+            if let Event::MouseWheel { delta, .. } = &mut start {
+                *delta = egui::Vec2::ZERO;
+            }
+            let mut end = start.clone();
+            if let Event::MouseWheel { phase, .. } = &mut end {
+                *phase = egui::TouchPhase::End;
+            }
+            vec![vec![Event::PointerMoved(p)], vec![start], vec![wheel(egui::TouchPhase::Move)], vec![], vec![end], vec![], vec![]]
+        }
         "type" => vec![vec![Event::Text(v.replace("\\n", "\n"))], vec![], vec![]],
         "wait" => vec![vec![]; v.parse().unwrap_or(10)],
         "move" => {
@@ -95,7 +117,7 @@ pub fn from_env() -> Option<Shot> {
         let (k, v) = step.split_once('=').unwrap_or((step, ""));
         match input_frames(k, v) {
             Some(f) => input.extend(f),
-            None if matches!(k, "click" | "ctrlclick" | "shiftclick" | "rclick" | "dclick" | "drag" | "key" | "type" | "wait" | "move") => eprintln!("shot: can't read step {step:?}"),
+            None if matches!(k, "click" | "ctrlclick" | "shiftclick" | "rclick" | "dclick" | "drag" | "scroll" | "key" | "type" | "wait" | "move") => eprintln!("shot: can't read step {step:?}"),
             None => script.push(step.to_string()),
         }
     }

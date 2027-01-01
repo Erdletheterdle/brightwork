@@ -42,7 +42,8 @@ pub fn hand_off(files: &[PathBuf]) -> bool {
     let mut msg = format!("{key}\n");
     for f in files {
         // send full paths: the running copy has its own working folder
-        let full = std::fs::canonicalize(f).unwrap_or_else(|_| f.clone());
+        // (absolute, not canonicalize: on Windows that adds a \\?\ prefix that would show in titles)
+        let full = std::path::absolute(f).unwrap_or_else(|_| f.clone());
         msg += &format!("{}\n", full.display());
     }
     msg += "\n";

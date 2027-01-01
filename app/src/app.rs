@@ -79,6 +79,7 @@ impl Tab {
 
     /// Record a whole-document change made since `before` and refresh the screen.
     pub fn commit(&mut self, label: &str, before: Document) {
+        self.doc.tidy_picks();
         // a shape or text layer that just became plain pixels: say so (it's easy to miss)
         for l in &self.doc.layers {
             if l.vector.is_some() || l.text.is_some() || l.no_pixels() {
