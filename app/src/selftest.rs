@@ -281,7 +281,9 @@ fn checks(dir: &Path) -> Vec<(&'static str, Box<dyn FnOnce() -> Check>)> {
                 d.merge_down();
                 d.groups_ok()?;
                 // drag the bottom layer into the top group, then back out below everything
-                let g = d.layers.iter().rposition(|l| l.is_group).ok_or("no group")?;
+                d.active = d.layers.len() - 1;
+                d.new_group();
+                let g = d.active;
                 ensure(d.move_to(0, g, brightwork_core::document::DropPlace::Into), "drag into group")?;
                 let inside = d.active;
                 ensure(d.layers[inside].parent.is_some(), "dragged layer isn't in the group")?;
