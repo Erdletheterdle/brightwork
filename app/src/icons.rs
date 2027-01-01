@@ -5,24 +5,10 @@ use eframe::egui::{self, pos2, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke
 
 /// The window icon: a warm-to-cool gradient tile with a bright spot.
 pub fn app_icon() -> egui::IconData {
-    let n = 64u32;
-    let mut rgba = Vec::with_capacity((n * n * 4) as usize);
-    for y in 0..n {
-        for x in 0..n {
-            let (fx, fy) = (x as f32 / n as f32, y as f32 / n as f32);
-            // rounded corners
-            let r = 12.0;
-            let cx = (x as f32).clamp(r, n as f32 - r);
-            let cy = (y as f32).clamp(r, n as f32 - r);
-            let inside = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt() <= r;
-            let d = ((fx - 0.62).powi(2) + (fy - 0.38).powi(2)).sqrt();
-            let glow = (1.0 - d * 3.2).clamp(0.0, 1.0);
-            let base = [40.0 + 200.0 * fx, 90.0 + 60.0 * (1.0 - fy), 200.0 - 120.0 * fx];
-            let px = |c: f32| (c + (255.0 - c) * glow).clamp(0.0, 255.0) as u8;
-            rgba.extend_from_slice(&[px(base[0]), px(base[1]), px(base[2]), if inside { 255 } else { 0 }]);
-        }
-    }
-    egui::IconData { rgba, width: n, height: n }
+    // drawn by tools/make_icon.py (the same picture as the Windows and Android icons)
+    let img = image::load_from_memory(include_bytes!("../assets/icon-256.png")).expect("built-in icon").into_rgba8();
+    let (width, height) = img.dimensions();
+    egui::IconData { rgba: img.into_raw(), width, height }
 }
 
 fn p(r: Rect, x: f32, y: f32) -> Pos2 {

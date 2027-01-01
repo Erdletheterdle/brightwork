@@ -15,7 +15,7 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TC/aarch64-linux-android28-cl
 cargo build --release --target aarch64-linux-android -p brightwork --lib
 
 OUT=target/android; rm -rf "$OUT/stage" && mkdir -p "$OUT/stage/lib/arm64-v8a" "$OUT/res/mipmap-xxxhdpi"
-python3 -I android/make_icon.py "$OUT/res/mipmap-xxxhdpi/ic_launcher.png"
+python3 -I tools/make_icon.py "$OUT/res/mipmap-xxxhdpi/ic_launcher.png" 192
 "$BT/aapt2" compile -o "$OUT/res.zip" --dir "$OUT/res"
 "$BT/aapt2" link -o "$OUT/unsigned.apk" -I "$ANDROID_HOME/platforms/android-35/android.jar" \
     --manifest android/AndroidManifest.xml "$OUT/res.zip" --auto-add-overlay
