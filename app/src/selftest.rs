@@ -397,6 +397,30 @@ fn checks(dir: &Path) -> Vec<(&'static str, Box<dyn FnOnce() -> Check>)> {
             ensure(d.delete_layer() && d.layers.len() == 1, "deleting the group")?;
             Ok("Ctrl- and Shift-click; line up, space out, move, drag, group, delete".into())
         })),
+        ("opening files from Explorer", Box::new({
+            let dir = dir.to_path_buf();
+            move || {
+                // a second copy hands its files to the running one
+                crate::instance::use_port_file(dir.join("selftest-instance.port"));
+                let rx = crate::instance::listen(eframe::egui::Context::default()).ok_or("couldn't listen")?;
+                let pic = dir.join("selftest-handoff.png");
+                image::RgbaImage::new(4, 4).save(&pic).map_err(|e| e.to_string())?;
+                let sent = crate::instance::hand_off(std::slice::from_ref(&pic));
+                let got = rx.recv_timeout(std::time::Duration::from_secs(3));
+                let _ = std::fs::remove_file(&pic);
+                let _ = std::fs::remove_file(dir.join("selftest-instance.port"));
+                ensure(sent, "the running copy didn't take the file")?;
+                let got = got.map_err(|_| "no file arrived")?;
+                ensure(got.file_name() == pic.file_name(), &format!("wrong file arrived: {}", got.display()))?;
+                // a stale port file (after a crash) just means: start normally
+                ensure(!crate::instance::hand_off(&[]), "handed off nothing")?;
+                // the Windows entries point at the program and only offer pictures
+                let e = crate::winshell::entries("C:\\Apps\\Brightwork.exe");
+                ensure(e.iter().any(|(k, _, v)| k == "Brightwork.Project\\shell\\open\\command" && v == "\"C:\\Apps\\Brightwork.exe\" \"%1\""), "project command")?;
+                ensure(!e.iter().any(|(k, n, _)| k == ".jpg" && n.is_empty()), "took over pictures")?;
+                Ok(format!("hand-off works; {} file-type entries", e.len()))
+            }
+        })),
         ("select colour range", Box::new(|| {
             let img = photo(300, 200);
             let c = img.get_pixel(150, 100).0;

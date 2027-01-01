@@ -17,6 +17,8 @@ A layered photo editor for Windows, written in Rust. Built for both mouse and to
 - **Filters**: blurs (Gaussian, box, motion, zoom), unsharp mask, clarity, dehaze, noise, emboss, pixelate, vignette and glow.
 - **Image**: resize (Lanczos), canvas size, rotate by any angle, flip.
 - **Files**: opens and exports PNG, JPEG, WebP, TIFF, BMP, GIF, ICO, TGA and QOI. `.bwork` project files keep layers and masks.
+- **Picking several layers**: Ctrl-click or Shift-click layers (on touch, the ✔ switch) to move, line up, space out, group, drag or delete them together.
+- **Windows**: `.bwork` projects open by double-click, pictures list Brightwork under "Open with" (your default app stays the default), and opening a file while Brightwork is running adds it as a tab. `Brightwork.exe --unregister` takes the file-type entries out again.
 - **Safety**: unlimited undo with a history panel. Unsaved work is autosaved and offered back after a crash. Saves are atomic.
 
 ## Touch

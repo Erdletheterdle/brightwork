@@ -6,6 +6,8 @@ mod dialogs;
 mod display;
 mod freetransform;
 mod icons;
+#[cfg(not(target_os = "android"))]
+mod instance;
 mod jobs;
 mod panels;
 mod pen;
@@ -15,6 +17,7 @@ mod selftest;
 mod shot;
 mod strokes;
 mod tools;
+mod winshell;
 
 #[cfg(not(target_os = "android"))]
 use std::process::ExitCode;
@@ -33,9 +36,41 @@ fn main_inner() -> ExitCode {
         let out = args.get(1).cloned().unwrap_or_else(|| "brightwork-selftest.txt".into());
         return selftest::run(std::path::Path::new(&out));
     }
+    #[cfg(windows)]
+    if let Some(flag @ ("--register" | "--unregister")) = args.first().map(String::as_str) {
+        // (Windows) add or take out the file-type entries, then quit
+        let Ok(exe) = std::env::current_exe() else { return ExitCode::FAILURE };
+        if flag == "--unregister" {
+            winshell::unregister(&exe);
+            return ExitCode::SUCCESS;
+        }
+        return match winshell::register(&exe) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let files: Vec<std::path::PathBuf> = args.iter().filter(|a| !a.starts_with("--")).map(Into::into).collect();
+    let scripted = std::env::var_os("BRIGHTWORK_SHOT").is_some();
+    // already running? it opens the files as new tabs, and this copy is done
+    if !scripted && instance::hand_off(&files) {
+        return ExitCode::SUCCESS;
+    }
     install_panic_hook();
     recovery::start_session();
-    let files: Vec<std::path::PathBuf> = args.iter().filter(|a| !a.starts_with("--")).map(Into::into).collect();
+    #[cfg(windows)]
+    if !scripted {
+        // keep Explorer's "Open with" and .bwork entries pointing at this program
+        if let Ok(exe) = std::env::current_exe() {
+            if winshell::is_main_copy(&exe) {
+                std::thread::spawn(move || {
+                    let _ = winshell::register(&exe);
+                });
+            }
+        }
+    }
 
     let icon = icons::app_icon();
     let viewport = eframe::egui::ViewportBuilder::default()
@@ -46,7 +81,15 @@ fn main_inner() -> ExitCode {
         .with_icon(icon);
     let make = |renderer| eframe::NativeOptions { viewport: viewport.clone(), renderer, ..Default::default() };
     let start = |renderer, files: Vec<std::path::PathBuf>| {
-        eframe::run_native("Brightwork", make(renderer), Box::new(move |cc| Ok(Box::new(app::App::new(cc, files)))))
+        eframe::run_native(
+            "Brightwork",
+            make(renderer),
+            Box::new(move |cc| {
+                let mut app = app::App::new(cc, files);
+                app.incoming = instance::listen(cc.egui_ctx.clone());
+                Ok(Box::new(app))
+            }),
+        )
     };
     // The GPU renderer is fastest; some older or virtual machines can't start it, so fall back to OpenGL.
     if let Err(first) = start(eframe::Renderer::Wgpu, files.clone()) {

@@ -143,6 +143,8 @@ pub struct App {
     pub text_sized: bool,
     /// Touch: tapping layer rows adds them to the picked layers (what Ctrl-click does).
     pub pick_many: bool,
+    /// Files sent over by a second copy of Brightwork (opened from Explorer while this one runs).
+    pub incoming: Option<std::sync::mpsc::Receiver<PathBuf>>,
     touch_mode_auto: bool,
     pub export: ExportOptions,
     pub recent: Vec<PathBuf>,
@@ -182,6 +184,7 @@ impl App {
             styled_compact: false,
             text_sized: false,
             pick_many: false,
+            incoming: None,
             touch_mode_auto: stored("touch_mode_auto").as_deref() != Some("0"),
             export: ExportOptions::default(),
             recent: stored("recent").map(|s| s.lines().map(PathBuf::from).collect()).unwrap_or_default(),
@@ -983,6 +986,10 @@ impl eframe::App for App {
         self.detect_touch(&ctx);
         self.poll_jobs(&ctx);
         self.handle_drops(&ctx);
+        let sent: Vec<PathBuf> = self.incoming.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        for p in sent {
+            self.open_path(&ctx, p);
+        }
         self.shortcuts(&ctx);
         self.autosave(&ctx);
         self.handle_close_request(&ctx);
