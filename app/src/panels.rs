@@ -372,6 +372,13 @@ fn layer_menu(app: &mut App, ui: &mut egui::Ui) {
     if !is_adj && ui.button("Layer style… (shadow, glow, outline)").clicked() {
         app.open_layer_style();
     }
+    let is_text = app.tab().is_some_and(|t| t.doc.active_layer().text.is_some());
+    if is_text && ui.button("Edit text…").clicked() {
+        app.edit_text_layer();
+    }
+    if is_text && ui.button("Convert text to shapes").on_hover_text("Reshape the letters with the Pen tool (the words stop being editable text)").clicked() {
+        app.text_to_shapes();
+    }
     ui.separator();
     for (label, t) in [("Flip layer horizontally", transform::Turn::FlipH), ("Flip layer vertically", transform::Turn::FlipV), ("Rotate layer 180°", transform::Turn::Half)] {
         if ui.button(label).clicked() && !app.layer_locked() {
@@ -938,6 +945,7 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
         let layer = &tab.doc.layers[i];
         let (visible, locked, name, has_mask, is_adj, clip, fx) = (layer.visible, layer.locked, layer.name.clone(), layer.mask.is_some(), layer.is_adjustment(), layer.clip, layer.has_effects());
         let is_vec = layer.vector.is_some();
+        let is_text = layer.text.is_some();
         ui.horizontal(|ui| {
             ui.set_min_height(row_h);
             if ui.add(egui::Button::new(if visible { "👁" } else { "–" }).min_size(vec2(row_h, row_h)).selected(visible)).on_hover_text("Show or hide").clicked() {
@@ -954,7 +962,7 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
                     t.commit(if locked { "Unlock layer" } else { "Lock layer" }, before);
                 }));
             }
-            let label = format!("{}{}{name}{}", if clip { "↳ " } else { "" }, if is_adj { "◐ " } else if is_vec { "◇ " } else { "" }, if has_mask && !is_adj { "  ▣" } else { "" }) + if fx { "  fx" } else { "" };
+            let label = format!("{}{}{name}{}", if clip { "↳ " } else { "" }, if is_adj { "◐ " } else if is_vec { "◇ " } else if is_text { "T  " } else { "" }, if has_mask && !is_adj { "  ▣" } else { "" }) + if fx { "  fx" } else { "" };
             let resp = ui.add_sized(vec2(ui.available_width(), row_h), egui::Button::selectable(active, label));
             if resp.clicked() {
                 tab.doc.active = i;

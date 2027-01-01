@@ -603,7 +603,10 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
                     if offset != (0, 0) {
                         let mut before = tab.doc.clone();
                         before.active_layer_mut().pixels = original;
-                        // a vector layer moves its shapes (stays sharp and editable)
+                        // a text layer moves its words, a vector layer its shapes (both stay editable)
+                        let (w, h) = (tab.doc.width, tab.doc.height);
+                        let (dx, dy) = (offset.0 as f32, offset.1 as f32);
+                        tab.doc.active_layer_mut().map_text(|q| (q.0 + dx, q.1 + dy), Some(1.0), w, h);
                         if let Some(vl) = tab.doc.active_layer_mut().vector.as_mut() {
                             let (dx, dy) = (offset.0 as f32, offset.1 as f32);
                             for sh in &mut vl.shapes {
@@ -620,10 +623,7 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
         Tool::Pen => crate::pen::input(app, ctx, response, p),
         Tool::Text => {
             if response.clicked() {
-                if app.layer_locked() {
-                    return;
-                }
-                app.dialog = Some(crate::dialogs::Dialog::text_at(p.x, p.y));
+                app.text_at(p.x, p.y);
             }
         }
         Tool::Hand => {}

@@ -257,6 +257,8 @@ struct ProjectLayer {
     /// Vector shapes (the layer PNG is still written, so older versions see the pixels).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vector: Option<crate::vector::VectorLayer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<crate::text::TextLayer>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -304,6 +306,7 @@ pub fn save_project(doc: &Document, path: &Path) -> Result<(), IoError> {
                 clip: l.clip,
                 effects: l.effects.clone(),
                 vector: l.vector.clone(),
+                text: l.text.clone(),
             })
             .collect(),
         has_selection: doc.selection.is_some(),
@@ -383,6 +386,7 @@ pub fn open_project(path: &Path) -> Result<Document, IoError> {
         };
         layer.clip = pl.clip;
         layer.effects = pl.effects.clone();
+        layer.text = pl.text.clone();
         if let Some(v) = &pl.vector {
             layer.vector = Some(v.clone());
             layer.render_vector();

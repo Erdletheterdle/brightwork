@@ -96,6 +96,16 @@ impl App {
                     "caf" => self.content_aware_fill(ctx),
                     "sheet" => self.sheet = true,
                     "menu" => self.menu_sheet = true,
+                    "text" => {
+                        let (w, h) = self.tabs.get(self.current).map_or((0.0, 0.0), |t| (t.doc.width as f32, t.doc.height as f32));
+                        self.settings.text.size = h / 8.0;
+                        self.text_at(w * 0.12, h * 0.4);
+                        if let Some(crate::dialogs::Dialog::Text { data, .. }) = &mut self.dialog {
+                            data.text = "Brightwork\nedit me".into();
+                            data.style.color = [255, 255, 255, 255];
+                            data.style.align = brightwork_core::text::Align::Center;
+                        }
+                    }
                     "pen" => {
                         // a curvy closed shape on a vector layer, selected in the Pen tool's Edit mode
                         use brightwork_core::vector::{Node, SubPath, VShape, VStroke, VectorLayer};

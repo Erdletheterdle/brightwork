@@ -120,6 +120,8 @@ pub struct Layer {
     /// Vector shapes: the layer's pixels are drawn from these, so they stay sharp and editable.
     /// Painting on the pixels directly turns the layer into an ordinary one.
     pub vector: Option<crate::vector::VectorLayer>,
+    /// Editable text: the layer's pixels are drawn from this. Painting turns it into an ordinary layer.
+    pub text: Option<crate::text::TextLayer>,
 }
 
 impl Layer {
@@ -138,7 +140,39 @@ impl Layer {
             clip: false,
             effects: vec![],
             vector: None,
+            text: None,
         }
+    }
+
+    /// An editable text layer of the given canvas size.
+    pub fn text(name: impl Into<String>, t: crate::text::TextLayer, w: u32, h: u32) -> Self {
+        let mut l = Layer::new(name, t.render(w, h));
+        l.text = Some(t);
+        l
+    }
+
+    /// Redraw a text layer's pixels from its settings.
+    pub fn render_text(&mut self) {
+        if let Some(t) = &self.text {
+            let (w, h) = (self.pixels.width(), self.pixels.height());
+            self.pixels = Arc::new(t.render(w, h));
+        }
+    }
+
+    /// Move (and evenly scale, by `scale`) a text layer so point p goes to f(p), redrawn at `w`×`h`.
+    /// Text can't be stretched or turned and stay text: pass `scale: None` for those, and the layer
+    /// becomes ordinary pixels (returns false so the caller transforms the pixels).
+    pub fn map_text(&mut self, f: impl Fn((f32, f32)) -> (f32, f32), scale: Option<f32>, w: u32, h: u32) -> bool {
+        let Some(t) = &mut self.text else { return false };
+        let Some(k) = scale else {
+            self.text = None;
+            return false;
+        };
+        (t.x, t.y) = f((t.x, t.y));
+        t.style.size *= k;
+        t.style.letter_spacing *= k;
+        self.pixels = Arc::new(t.render(w, h));
+        true
     }
 
     /// A vector layer of the given canvas size, drawn from `shapes`.
@@ -218,6 +252,7 @@ impl Layer {
     /// Pixels to paint on. A vector layer stops being one: its shapes are dropped and the pixels kept.
     pub fn pixels_mut(&mut self) -> &mut RgbaImage {
         self.vector = None;
+        self.text = None;
         Arc::make_mut(&mut self.pixels)
     }
 

@@ -59,7 +59,8 @@ pub enum Dialog {
     ColorRange { color: [u8; 3], fuzz: f32, image: Arc<RgbaImage>, before: Document, shown: Option<([u8; 3], f32)> },
     /// Editing an adjustment layer's settings: changes show live; Cancel puts `before` back.
     AdjustLayer { layer_id: u64, effect: Effect, before: Document, label: &'static str },
-    Text { x: f32, y: f32, text: String },
+    /// Editing a text layer live: its settings, and the document before (OK records undo, Cancel restores).
+    Text { layer_id: u64, data: brightwork_core::text::TextLayer, before: Document, label: &'static str },
     RenameLayer(String),
     JpegQuality(PathBuf),
     Recover(Vec<(String, PathBuf)>),
@@ -85,9 +86,7 @@ impl Dialog {
     pub fn browse(dir: PathBuf) -> Self {
         Dialog::Browse { dir, entries: None }
     }
-    pub fn text_at(x: f32, y: f32) -> Self {
-        Dialog::Text { x, y, text: String::new() }
-    }
+
     pub fn is_effect(&self) -> bool {
         matches!(self, Dialog::Effect { .. })
     }
@@ -98,6 +97,70 @@ impl Dialog {
 }
 
 impl App {
+    /// Text tool tap: edit the text layer under the finger, or start new text there.
+    pub fn text_at(&mut self, x: f32, y: f32) {
+        let Some(t) = self.tabs.get_mut(self.current) else { return };
+        let hit = (0..t.doc.layers.len()).rev().find(|&i| {
+            let l = &t.doc.layers[i];
+            l.visible && !l.locked && l.text.as_ref().is_some_and(|tx| {
+                let (bx, by, bw, bh) = tx.bounds();
+                x >= bx - 8.0 && x <= bx + bw + 8.0 && y >= by - 8.0 && y <= by + bh + 8.0
+            })
+        });
+        let before = t.doc.clone();
+        if let Some(i) = hit {
+            t.doc.active = i;
+            let data = t.doc.layers[i].text.clone().expect("text layer");
+            let layer_id = t.doc.layers[i].id;
+            self.dialog = Some(Dialog::Text { layer_id, data, before, label: "Edit text" });
+            return;
+        }
+        if self.layer_locked() {
+            return;
+        }
+        let mut style = self.settings.text.clone();
+        style.color = self.primary;
+        let (font, font_name) = match &self.settings.font {
+            Some((n, p)) => (Some(p.clone()), n.clone()),
+            None => (None, "Built-in (Ubuntu Light)".to_string()),
+        };
+        let data = brightwork_core::text::TextLayer { text: String::new(), font, font_name, style, x, y };
+        let t = &mut self.tabs[self.current];
+        let (w, h) = (t.doc.width, t.doc.height);
+        t.doc.add_layer(Layer::text("Text", data.clone(), w, h));
+        let layer_id = t.doc.active_layer().id;
+        t.refresh();
+        self.dialog = Some(Dialog::Text { layer_id, data, before, label: "Text" });
+    }
+
+    /// Edit the active text layer (Layer menu).
+    pub fn edit_text_layer(&mut self) {
+        let Some(t) = self.tab() else { return };
+        let Some(tx) = &t.doc.active_layer().text else { return };
+        let (x, y) = (tx.x + 1.0, tx.y + 1.0);
+        self.text_at(x, y);
+    }
+
+    /// Turn the active text layer into vector shapes (reshape the letters with the Pen tool).
+    pub fn text_to_shapes(&mut self) {
+        self.edit("Text to shapes", |d| {
+            let (w, h) = (d.width, d.height);
+            let l = d.active_layer_mut();
+            let Some(t) = l.text.take() else { return Ok(false) };
+            let shape = t.to_shape();
+            let mut v = Layer::vector(l.name.clone(), brightwork_core::vector::VectorLayer { shapes: vec![shape] }, w, h);
+            v.opacity = l.opacity;
+            v.blend = l.blend;
+            v.visible = l.visible;
+            v.effects = l.effects.clone();
+            v.mask = l.mask.clone();
+            v.mask_enabled = l.mask_enabled;
+            v.clip = l.clip;
+            *l = v;
+            Ok(true)
+        });
+    }
+
     pub fn open_layer_style(&mut self) {
         use brightwork_core::effects::{EffectEntry, LayerEffect};
         let Some(t) = self.tab() else { return };
@@ -1042,24 +1105,33 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 app.cancel_preview();
             }
         }
-        Dialog::Text { x, y, text: body } => {
+        Dialog::Text { layer_id, data, before, label } => {
             let fonts = app.fonts.get_or_insert_with(text::system_fonts).clone();
-            window("Add text").show(ctx, |ui| {
-                ui.add(egui::TextEdit::multiline(body).desired_rows(3).desired_width(360.0).hint_text("Type here"));
-                let st = &mut app.settings.text;
+            let mut ok = false;
+            let mut cancel = false;
+            side_window(if *label == "Text" { "Add text" } else { "Edit text" }, ctx, 440.0).show(ctx, |ui| {
+                let r = ui.add(egui::TextEdit::multiline(&mut data.text).desired_rows(3).desired_width(if compact() { f32::INFINITY } else { 380.0 }).hint_text("Type here"));
+                if data.text.is_empty() {
+                    r.request_focus();
+                }
+                let st = &mut data.style;
                 egui::Grid::new("text").num_columns(2).show(ui, |ui| {
                     ui.label("Font");
-                    let current = app.settings.font.as_ref().map_or("Built-in (Ubuntu Light)".to_string(), |f| f.0.clone());
-                    egui::ComboBox::from_id_salt("font").selected_text(current).height(400.0).show_ui(ui, |ui| {
-                        if ui.selectable_label(app.settings.font.is_none(), "Built-in (Ubuntu Light)").clicked() {
-                            app.settings.font = None;
+                    egui::ComboBox::from_id_salt("font").selected_text(data.font_name.clone()).height(400.0).width(if compact() { 200.0 } else { 260.0 }).show_ui(ui, |ui| {
+                        if ui.selectable_label(data.font.is_none(), "Built-in (Ubuntu Light)").clicked() {
+                            data.font = None;
+                            data.font_name = "Built-in (Ubuntu Light)".into();
                         }
                         for f in &fonts {
-                            if ui.selectable_label(app.settings.font.as_ref().is_some_and(|c| c.1 == f.1), &f.0).clicked() {
-                                app.settings.font = Some(f.clone());
+                            if ui.selectable_label(data.font.as_ref() == Some(&f.1), &f.0).clicked() {
+                                data.font = Some(f.1.clone());
+                                data.font_name = f.0.clone();
                             }
                         }
                     });
+                    ui.end_row();
+                    ui.label("Colour");
+                    ui.color_edit_button_srgba_unmultiplied(&mut st.color);
                     ui.end_row();
                     ui.label("Size");
                     ui.add(egui::Slider::new(&mut st.size, 4.0..=1000.0).logarithmic(true).suffix(" px"));
@@ -1078,31 +1150,37 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     });
                     ui.end_row();
                 });
-                ui.label(RichText::new("Uses the primary colour. The text goes on a new layer you can move.").weak());
-                let (ok, cancel) = ok_cancel(ui, "Add", touch);
-                if ok && !body.trim().is_empty() {
-                    let font = match &app.settings.font {
-                        Some((_, p)) => text::load_font(p),
-                        None => Ok(text::builtin_font()),
-                    };
-                    match font {
-                        Ok(font) => {
-                            let mut style = app.settings.text.clone();
-                            style.color = app.primary;
-                            let (tx, ty, s) = (*x, *y, body.clone());
-                            let name: String = s.lines().next().unwrap_or("Text").chars().take(24).collect();
-                            app.edit("Text", |d| {
-                                let mut img = RgbaImage::new(d.width, d.height);
-                                text::draw(&mut img, &font, &s, tx, ty, &style);
-                                d.add_layer(Layer::new(name, img));
-                                Ok(true)
-                            });
-                        }
-                        Err(e) => app.error(e),
+                ui.label(RichText::new("Stays editable: tap it again with the Text tool. Move it with the Move tool.").weak());
+                (ok, cancel) = ok_cancel(ui, "OK", touch);
+            });
+            let id = *layer_id;
+            let mut remember = None;
+            if let Some(t) = app.tab_mut() {
+                if let Some(l) = t.doc.layers.iter_mut().find(|l| l.id == id) {
+                    if l.text.as_ref() != Some(data) {
+                        l.text = Some(data.clone());
+                        l.name = data.text.lines().next().filter(|s| !s.trim().is_empty()).unwrap_or("Text").chars().take(24).collect();
+                        l.render_text();
+                        t.refresh();
                     }
                 }
-                keep = !(ok || cancel);
-            });
+                if ok || cancel {
+                    keep = false;
+                    let before = std::mem::replace(before, Document::new(1, 1, [0; 4]).unwrap());
+                    if ok && !data.text.trim().is_empty() {
+                        t.commit(label, before);
+                        remember = Some(data.clone());
+                    } else {
+                        t.doc = before;
+                        t.refresh();
+                    }
+                }
+            }
+            // the next new text starts with these settings
+            if let Some(d) = remember {
+                app.settings.text = d.style.clone();
+                app.settings.font = d.font.clone().map(|p| (d.font_name.clone(), p));
+            }
         }
         Dialog::RenameLayer(name) => {
             window("Rename layer").show(ctx, |ui| {

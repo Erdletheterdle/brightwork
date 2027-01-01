@@ -75,7 +75,7 @@ pub fn resize(doc: &mut Document, w: u32, h: u32, how: Resample) -> Result<(), D
     check_size(w, h)?;
     let (sx, sy) = (w as f32 / doc.width as f32, h as f32 / doc.height as f32);
     for l in &mut doc.layers {
-        if l.map_vector(|(x, y)| (x * sx, y * sy), (sx * sy).sqrt(), w, h) {
+        if l.map_text(|(x, y)| (x * sx, y * sy), ((sx - sy).abs() < 0.01 * sx.max(sy)).then_some(sx), w, h) || l.map_vector(|(x, y)| (x * sx, y * sy), (sx * sy).sqrt(), w, h) {
         } else if !l.is_adjustment() {
             l.pixels = Arc::new(resize_rgba(&l.pixels, w, h, how));
         }
@@ -111,7 +111,7 @@ pub fn canvas_size(doc: &mut Document, w: u32, h: u32, anchor: Anchor, fill: [u8
     };
     let (dx, dy) = (off(doc.width, w, anchor.0), off(doc.height, h, anchor.1));
     for (i, l) in doc.layers.iter_mut().enumerate() {
-        if l.map_vector(|(x, y)| (x + dx as f32, y + dy as f32), 1.0, w, h) {
+        if l.map_text(|(x, y)| (x + dx as f32, y + dy as f32), Some(1.0), w, h) || l.map_vector(|(x, y)| (x + dx as f32, y + dy as f32), 1.0, w, h) {
         } else if !l.is_adjustment() {
             let bg = if i == 0 { fill } else { [0, 0, 0, 0] };
             let mut out = RgbaImage::from_pixel(w, h, Rgba(bg));
@@ -138,7 +138,7 @@ pub fn crop(doc: &mut Document, r: Rect) -> Result<(), DocError> {
     let r = r.intersect(&doc.bounds());
     check_size(r.w, r.h)?;
     for l in &mut doc.layers {
-        if l.map_vector(|(x, y)| (x - r.x as f32, y - r.y as f32), 1.0, r.w, r.h) {
+        if l.map_text(|(x, y)| (x - r.x as f32, y - r.y as f32), Some(1.0), r.w, r.h) || l.map_vector(|(x, y)| (x - r.x as f32, y - r.y as f32), 1.0, r.w, r.h) {
         } else if !l.is_adjustment() {
             l.pixels = Arc::new(imageops::crop_imm(l.pixels.as_ref(), r.x, r.y, r.w, r.h).to_image());
         }
@@ -186,6 +186,7 @@ pub fn turn(doc: &mut Document, t: Turn) {
     let (w0, h0) = (doc.width as f32, doc.height as f32);
     let (nw, nh) = if matches!(t, Turn::Cw90 | Turn::Ccw90) { (doc.height, doc.width) } else { (doc.width, doc.height) };
     for l in &mut doc.layers {
+        l.map_text(|p| p, None, nw, nh); // turned text becomes pixels
         if l.map_vector(turn_point(t, w0, h0), 1.0, nw, nh) {
         } else if !l.is_adjustment() {
             l.pixels = Arc::new(turn_buf(l.pixels.as_ref(), t));
@@ -207,6 +208,7 @@ pub fn turn_layer(doc: &mut Document, t: Turn) {
     if l.is_adjustment() {
         return;
     }
+    l.map_text(|p| p, None, w, h);
     if l.vector.is_some() {
         // turn about the canvas centre, then re-centre like the pixels below
         let (fw, fh) = (w as f32, h as f32);
@@ -288,6 +290,7 @@ pub fn rotate(doc: &mut Document, degrees: f32, expand: bool, fill: [u8; 4]) -> 
     check_size(w, h)?;
     let (scx, scy, dcx, dcy) = (w0 / 2.0, h0 / 2.0, w as f32 / 2.0, h as f32 / 2.0);
     for (i, l) in doc.layers.iter_mut().enumerate() {
+        l.map_text(|p| p, None, w, h);
         if l.map_vector(|(x, y)| (c * (x - scx) - s * (y - scy) + dcx, s * (x - scx) + c * (y - scy) + dcy), 1.0, w, h) {
         } else if !l.is_adjustment() {
             l.pixels = Arc::new(rotate_rgba(&l.pixels, degrees, w, h, (i == 0).then_some(fill)));
@@ -304,7 +307,7 @@ pub fn rotate(doc: &mut Document, degrees: f32, expand: bool, fill: [u8; 4]) -> 
 pub fn offset_layer(doc: &mut Document, dx: i64, dy: i64) {
     let (w, h) = (doc.width, doc.height);
     let l = doc.active_layer_mut();
-    if l.is_adjustment() || l.map_vector(|(x, y)| (x + dx as f32, y + dy as f32), 1.0, w, h) {
+    if l.is_adjustment() || l.map_text(|(x, y)| (x + dx as f32, y + dy as f32), Some(1.0), w, h) || l.map_vector(|(x, y)| (x + dx as f32, y + dy as f32), 1.0, w, h) {
         return;
     }
     let mut out = RgbaImage::new(w, h);
@@ -427,10 +430,15 @@ pub fn free_transform(doc: &mut Document, from: Rect, p: &Placement) {
         return;
     }
     // a whole vector layer transforms its shapes (stays sharp); with a selection it becomes pixels
+    let even = p.angle_deg.abs() < 0.01 && p.sx > 0.0 && (p.sx - p.sy).abs() < 0.01 * p.sx;
+    if sel.is_none() && l.map_text(|q| p.map(from, q), even.then_some(p.sx), w, h) {
+        return;
+    }
     if sel.is_none() && l.map_vector(|q| p.map(from, q), (p.sx.abs() * p.sy.abs()).sqrt(), w, h) {
         return;
     }
     l.vector = None;
+    l.text = None;
     let (moving, mut rest) = lift(&l.pixels, sel.as_deref());
     let placed = place(&moving, from, p, w, h);
     for (r, t) in rest.pixels_mut().zip(placed.pixels()) {
@@ -469,6 +477,22 @@ mod tests {
         // painting turns it into pixels
         d.layers[1].pixels_mut();
         assert!(d.layers[1].vector.is_none());
+    }
+
+    #[test]
+    fn text_layers_stay_text_when_moved_or_scaled_evenly() {
+        use crate::text::{TextLayer, TextStyle};
+        let mut d = Document::new(200, 100, [255, 255, 255, 255]).unwrap();
+        let t = TextLayer { text: "Hi".into(), font: None, font_name: "Built-in".into(), style: TextStyle { size: 30.0, ..Default::default() }, x: 10.0, y: 20.0 };
+        d.add_layer(crate::Layer::text("Hi", t, 200, 100));
+        resize(&mut d, 400, 200, Resample::Bilinear).unwrap();
+        crop(&mut d, Rect::new(10, 10, 300, 150)).unwrap();
+        let t = d.layers[1].text.as_ref().expect("still text");
+        assert_eq!((t.x, t.y, t.style.size), (10.0, 30.0, 60.0));
+        assert!(d.layers[1].pixels.pixels().any(|p| p.0[3] > 0));
+        // stretching can't keep it as text
+        resize(&mut d, 300, 100, Resample::Bilinear).unwrap();
+        assert!(d.layers[1].text.is_none());
     }
 
     #[test]

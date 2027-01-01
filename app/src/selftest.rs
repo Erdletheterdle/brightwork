@@ -216,6 +216,20 @@ fn checks(dir: &Path) -> Vec<(&'static str, Box<dyn FnOnce() -> Check>)> {
             let _ = std::fs::remove_file(&p);
             Ok(format!("star kept through resize; SVG out and back in {:?}", t.elapsed()))
         }})),
+        ("editable text", Box::new(|| {
+            use brightwork_core::text::{TextLayer, TextStyle};
+            let fonts = text::system_fonts();
+            let font = fonts.first().map(|f| f.1.clone());
+            let t = TextLayer { text: "Editable".into(), font: font.clone(), font_name: "f".into(), style: TextStyle { size: 40.0, ..Default::default() }, x: 10.0, y: 10.0 };
+            let mut doc = Document::from_image(photo(300, 100), "p").map_err(|e| e.to_string())?;
+            doc.add_layer(Layer::text("Editable", t, 300, 100));
+            ensure(doc.layers[1].pixels.pixels().any(|p| p.0[3] > 0), "text drew nothing")?;
+            transform::offset_layer(&mut doc, 5, 5);
+            ensure(doc.layers[1].text.as_ref().is_some_and(|t| t.x == 15.0), "moving lost the text")?;
+            let shape = doc.layers[1].text.as_ref().unwrap().to_shape();
+            ensure(shape.paths.len() >= 8, "text to shapes made too few outlines")?;
+            Ok(format!("{} letter outlines, font {}", shape.paths.len(), font.map_or("built-in".into(), |p| p.display().to_string())))
+        })),
         ("select colour range", Box::new(|| {
             let img = photo(300, 200);
             let c = img.get_pixel(150, 100).0;
