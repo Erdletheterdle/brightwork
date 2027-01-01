@@ -379,6 +379,96 @@ impl Placement {
     }
 }
 
+/// Which edge or centre to line a layer up with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignTo {
+    Left,
+    HCentre,
+    Right,
+    Top,
+    VCentre,
+    Bottom,
+}
+
+impl AlignTo {
+    pub const ALL: [AlignTo; 6] = [AlignTo::Left, AlignTo::HCentre, AlignTo::Right, AlignTo::Top, AlignTo::VCentre, AlignTo::Bottom];
+    pub fn name(self) -> &'static str {
+        match self {
+            AlignTo::Left => "Left edges",
+            AlignTo::HCentre => "Centres across",
+            AlignTo::Right => "Right edges",
+            AlignTo::Top => "Top edges",
+            AlignTo::VCentre => "Centres up and down",
+            AlignTo::Bottom => "Bottom edges",
+        }
+    }
+}
+
+/// What layer `i` shows (a group: everything inside), as a box.
+pub fn shown_bounds(doc: &Document, i: usize) -> Option<Rect> {
+    doc.block(i)
+        .filter(|&j| !doc.layers[j].no_pixels())
+        .filter_map(|j| {
+            let l = &doc.layers[j];
+            content_bounds(&l.pixels, l.mask.as_deref().filter(|_| l.mask_enabled))
+        })
+        .reduce(|a, b| a.union(&b))
+}
+
+/// Line the active layer (or group) up with the selection, or with the canvas if nothing is selected.
+pub fn align_layer(doc: &mut Document, to: AlignTo) -> bool {
+    let target = doc.selection.as_deref().and_then(crate::selection::bounds).unwrap_or(doc.bounds());
+    let Some(b) = shown_bounds(doc, doc.active) else { return false };
+    let (tx, ty, tw, th) = (target.x as i64, target.y as i64, target.w as i64, target.h as i64);
+    let (bx, by, bw, bh) = (b.x as i64, b.y as i64, b.w as i64, b.h as i64);
+    let (dx, dy) = match to {
+        AlignTo::Left => (tx - bx, 0),
+        AlignTo::HCentre => ((tx + tw / 2) - (bx + bw / 2), 0),
+        AlignTo::Right => ((tx + tw) - (bx + bw), 0),
+        AlignTo::Top => (0, ty - by),
+        AlignTo::VCentre => (0, (ty + th / 2) - (by + bh / 2)),
+        AlignTo::Bottom => (0, (ty + th) - (by + bh)),
+    };
+    if dx == 0 && dy == 0 {
+        return false;
+    }
+    offset_layer(doc, dx, dy);
+    true
+}
+
+/// Space out the layers inside the active group (or the group the active layer is in) evenly,
+/// left to right or top to bottom. The outermost two stay put. Needs three or more.
+pub fn distribute(doc: &mut Document, across: bool) -> Result<bool, String> {
+    let a = doc.active;
+    let gid = if doc.layers[a].is_group { doc.layers[a].id } else { doc.layers[a].parent.ok_or("Put the layers to space out in a group, then pick the group.")? };
+    let mut items: Vec<(u64, f32)> = (0..doc.layers.len())
+        .filter(|&i| doc.layers[i].parent == Some(gid))
+        .filter_map(|i| {
+            let b = shown_bounds(doc, i)?;
+            Some((doc.layers[i].id, if across { b.x as f32 + b.w as f32 / 2.0 } else { b.y as f32 + b.h as f32 / 2.0 }))
+        })
+        .collect();
+    if items.len() < 3 {
+        return Err("Spacing out needs three or more layers with something on them in the group.".into());
+    }
+    items.sort_by(|p, q| p.1.total_cmp(&q.1));
+    let (first, last) = (items[0].1, items[items.len() - 1].1);
+    let step = (last - first) / (items.len() - 1) as f32;
+    let mut moved = false;
+    for (k, (id, c)) in items.iter().enumerate() {
+        let d = (first + step * k as f32 - c).round() as i64;
+        if d == 0 {
+            continue;
+        }
+        let Some(i) = doc.layers.iter().position(|l| l.id == *id) else { continue };
+        doc.active = i;
+        if across { offset_layer(doc, d, 0) } else { offset_layer(doc, 0, d) }
+        moved = true;
+    }
+    doc.active = a;
+    Ok(moved)
+}
+
 /// Bounding box of the pixels that aren't fully transparent (weighted by `mask` when given).
 pub fn content_bounds(img: &RgbaImage, mask: Option<&GrayImage>) -> Option<Rect> {
     let (w, h) = img.dimensions();
@@ -483,6 +573,51 @@ pub fn free_transform(doc: &mut Document, from: Rect, p: &Placement) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn align_and_distribute() {
+        let mut d = Document::new(100, 50, [0, 0, 0, 0]).unwrap();
+        let dot = |x: u32, y: u32| {
+            let mut img = RgbaImage::new(100, 50);
+            for yy in y..y + 10 {
+                for xx in x..x + 10 {
+                    img.put_pixel(xx, yy, image::Rgba([255, 0, 0, 255]));
+                }
+            }
+            img
+        };
+        d.add_layer(crate::Layer::new("a", dot(5, 5)));
+        assert!(align_layer(&mut d, AlignTo::Right));
+        assert_eq!(shown_bounds(&d, 1).unwrap(), Rect::new(90, 5, 10, 10));
+        assert!(align_layer(&mut d, AlignTo::VCentre));
+        assert_eq!(shown_bounds(&d, 1).unwrap().y, 20);
+        assert!(!align_layer(&mut d, AlignTo::VCentre), "already there");
+        // to a selection
+        d.selection = Some(std::sync::Arc::new(crate::selection::rect(100, 50, Rect::new(10, 0, 30, 50))));
+        assert!(align_layer(&mut d, AlignTo::Left));
+        assert_eq!(shown_bounds(&d, 1).unwrap().x, 10);
+        d.selection = None;
+        // three in a group, unevenly spaced → evenly spaced
+        let mut d = Document::new(100, 50, [0, 0, 0, 0]).unwrap();
+        d.add_layer(crate::Layer::new("a", dot(0, 0)));
+        d.add_layer(crate::Layer::new("b", dot(20, 0)));
+        d.add_layer(crate::Layer::new("c", dot(90, 0)));
+        d.active = 1;
+        d.group_active(); // [bg, a, G, b, c]
+        let g = |d: &Document| d.layers.iter().position(|l| l.is_group).unwrap();
+        let gi = g(&d);
+        assert!(d.move_to(gi + 1, gi, crate::document::DropPlace::Into));
+        let gi = g(&d);
+        assert!(d.move_to(gi + 1, gi, crate::document::DropPlace::Into));
+        assert_eq!(d.layers.len(), 5);
+        d.groups_ok().unwrap();
+        d.active = d.layers.iter().position(|l| l.is_group).unwrap();
+        assert!(distribute(&mut d, true).unwrap());
+        let xs: Vec<u32> = (0..d.layers.len()).filter(|&i| !d.layers[i].is_group && i > 0).map(|i| shown_bounds(&d, i).unwrap().x).collect();
+        let mut xs = xs;
+        xs.sort();
+        assert_eq!(xs, [0, 45, 90]);
+    }
 
     #[test]
     fn vector_layers_stay_vector_through_transforms() {

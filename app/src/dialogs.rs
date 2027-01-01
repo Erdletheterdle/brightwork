@@ -144,6 +144,20 @@ impl App {
         self.text_at(x, y);
     }
 
+    /// Line the active layer or group up with the canvas or selection.
+    pub fn align(&mut self, to: brightwork_core::transform::AlignTo) {
+        if self.tab().is_some_and(|t| t.doc.block(t.doc.active).any(|i| t.doc.layers[i].locked) || t.doc.locked_at(t.doc.active)) {
+            self.error("A locked layer can't move. Unlock it in the Layers panel.");
+            return;
+        }
+        self.edit(to.name(), |d| Ok(brightwork_core::transform::align_layer(d, to)));
+    }
+
+    /// Space out the layers in the active group.
+    pub fn distribute(&mut self, across: bool) {
+        self.edit("Space out", |d| brightwork_core::transform::distribute(d, across));
+    }
+
     /// Unite / subtract / intersect / exclude shapes (Layer menu).
     pub fn combine_shapes(&mut self, op: brightwork_core::vector::BoolOp) {
         let Some(t) = self.tab_mut() else { return };

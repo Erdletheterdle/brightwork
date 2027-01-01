@@ -251,6 +251,36 @@ fn checks(dir: &Path) -> Vec<(&'static str, Box<dyn FnOnce() -> Check>)> {
             ensure(n > 0 && n <= 20, &format!("the result should be a few editable points, got {n}"))?;
             Ok(format!("unite, subtract, overlap and cut-out all work; result has {n} points"))
         })),
+        ("align and space out", Box::new(|| {
+            use brightwork_core::transform::{align_layer, distribute, shown_bounds, AlignTo};
+            let mut d = Document::new(200, 100, [255, 255, 255, 255]).map_err(|e| e.to_string())?;
+            for x in [10u32, 40, 170] {
+                let mut img = image::RgbaImage::new(200, 100);
+                for yy in 40..60 {
+                    for xx in x..x + 20 {
+                        img.put_pixel(xx, yy, image::Rgba([0, 0, 0, 255]));
+                    }
+                }
+                d.add_layer(Layer::new(format!("box {x}"), img));
+            }
+            d.active = 3;
+            ensure(align_layer(&mut d, AlignTo::Bottom), "align bottom")?;
+            ensure(shown_bounds(&d, 3).is_some_and(|b| b.y + b.h == 100), "not at the bottom edge")?;
+            ensure(align_layer(&mut d, AlignTo::VCentre), "align centre")?;
+            // group the three boxes and space them out
+            d.active = 1;
+            d.group_active();
+            for _ in 0..2 {
+                let g = d.layers.iter().position(|l| l.is_group).ok_or("no group")?;
+                ensure(d.move_to(g + 1, g, brightwork_core::document::DropPlace::Into), "into group")?;
+            }
+            d.active = d.layers.iter().position(|l| l.is_group).ok_or("no group")?;
+            distribute(&mut d, true)?;
+            let mut xs: Vec<u32> = (1..d.layers.len()).filter(|&i| !d.layers[i].is_group).filter_map(|i| shown_bounds(&d, i)).map(|b| b.x).collect();
+            xs.sort();
+            ensure(xs == [10, 90, 170], &format!("spacing came out {xs:?}"))?;
+            Ok("edges, centres and even spacing".into())
+        })),
         ("layer groups", Box::new({
             let dir = dir.to_path_buf();
             move || {

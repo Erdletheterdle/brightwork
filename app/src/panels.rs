@@ -394,6 +394,25 @@ fn layer_menu(app: &mut App, ui: &mut egui::Ui) {
             }
         });
     }
+    submenu(ui, "Align and space out", |ui| {
+        ui.label(RichText::new("Lines up with the selection, or the canvas").weak());
+        for to in transform::AlignTo::ALL {
+            if ui.button(to.name()).clicked() {
+                app.align(to);
+                ui.close();
+            }
+        }
+        ui.separator();
+        ui.label(RichText::new("The layers in this group").weak());
+        if ui.button("Space out evenly across").clicked() {
+            app.distribute(true);
+            ui.close();
+        }
+        if ui.button("Space out evenly up and down").clicked() {
+            app.distribute(false);
+            ui.close();
+        }
+    });
     if is_group && ui.button("Ungroup (Ctrl+Shift+G)").clicked() {
         app.edit("Ungroup", |d| Ok(d.ungroup()));
     }
@@ -457,6 +476,59 @@ fn layer_menu(app: &mut App, ui: &mut egui::Ui) {
             d.selection = d.active_layer().mask.clone();
             Ok(true)
         });
+    }
+}
+
+/// A drawn icon for an align button: two bars lined up against an edge or centre line.
+fn align_icon(ui: &mut egui::Ui, to: transform::AlignTo, side: f32) -> egui::Response {
+    use transform::AlignTo as A;
+    let (r, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+    let v = if resp.hovered() { ui.visuals().widgets.hovered } else { ui.visuals().widgets.inactive };
+    ui.painter().rect_filled(r, 4.0, v.weak_bg_fill);
+    let c = v.fg_stroke.color;
+    let s = side * 0.6;
+    let b = egui::Rect::from_center_size(r.center(), vec2(s, s));
+    let bar = s * 0.22;
+    let (long, short) = (s * 0.9, s * 0.5);
+    let horizontal = matches!(to, A::Left | A::HCentre | A::Right);
+    let line = egui::Stroke::new(1.5, ui.visuals().selection.stroke.color);
+    for (k, len) in [(0.3, long), (0.7, short)] {
+        let rect = if horizontal {
+            let y = b.top() + s * k;
+            let x0 = match to {
+                A::Left => b.left(),
+                A::Right => b.right() - len,
+                _ => b.center().x - len / 2.0,
+            };
+            egui::Rect::from_min_size(egui::pos2(x0, y - bar / 2.0), vec2(len, bar))
+        } else {
+            let x = b.left() + s * k;
+            let y0 = match to {
+                A::Top => b.top(),
+                A::Bottom => b.bottom() - len,
+                _ => b.center().y - len / 2.0,
+            };
+            egui::Rect::from_min_size(egui::pos2(x - bar / 2.0, y0), vec2(bar, len))
+        };
+        ui.painter().rect_filled(rect, 1.0, c);
+    }
+    match to {
+        A::Left => ui.painter().vline(b.left(), r.y_range().shrink(3.0), line),
+        A::HCentre => ui.painter().vline(b.center().x, r.y_range().shrink(3.0), line),
+        A::Right => ui.painter().vline(b.right(), r.y_range().shrink(3.0), line),
+        A::Top => ui.painter().hline(r.x_range().shrink(3.0), b.top(), line),
+        A::VCentre => ui.painter().hline(r.x_range().shrink(3.0), b.center().y, line),
+        A::Bottom => ui.painter().hline(r.x_range().shrink(3.0), b.bottom(), line),
+    };
+    resp
+}
+
+fn align_buttons(app: &mut App, ui: &mut egui::Ui) {
+    let side = if app.touch_mode { 44.0 } else { 26.0 };
+    for to in transform::AlignTo::ALL {
+        if align_icon(ui, to, side).on_hover_text(to.name()).clicked() {
+            app.align(to);
+        }
     }
 }
 
@@ -712,6 +784,9 @@ fn tool_options(app: &mut App, ui: &mut egui::Ui) {
         }
         Tool::Move => {
             ui.label("Drag to move the active layer.");
+            ui.separator();
+            ui.label("Line up with the canvas (or selection):");
+            align_buttons(app, ui);
         }
         Tool::Pen => {}
         Tool::Hand => {
