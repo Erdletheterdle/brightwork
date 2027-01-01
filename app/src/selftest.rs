@@ -247,7 +247,9 @@ fn checks(dir: &Path) -> Vec<(&'static str, Box<dyn FnOnce() -> Check>)> {
             for op in BoolOp::ALL {
                 ensure(combine(&[sq.clone(), c.clone()], op).is_some_and(|s| !s.paths.is_empty()), op.name())?;
             }
-            Ok("unite, subtract, overlap and cut-out all work".into())
+            let n: usize = combine(&[sq.clone(), c.clone()], BoolOp::Subtract).map_or(0, |s| s.paths.iter().map(|p| p.nodes.len()).sum());
+            ensure(n > 0 && n <= 20, &format!("the result should be a few editable points, got {n}"))?;
+            Ok(format!("unite, subtract, overlap and cut-out all work; result has {n} points"))
         })),
         ("layer groups", Box::new({
             let dir = dir.to_path_buf();

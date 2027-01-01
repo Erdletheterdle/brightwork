@@ -606,7 +606,7 @@ pub fn combine(shapes: &[VShape], op: BoolOp) -> Option<VShape> {
     let paths = rings
         .into_iter()
         .filter(|r| r.len() >= 3)
-        .map(|r| SubPath { nodes: r.into_iter().map(|p| Node::corner((p[0] as f32, p[1] as f32))).collect(), closed: true })
+        .map(|r| fit_ring(&r.into_iter().map(|p| (p[0] as f32, p[1] as f32)).collect::<Vec<_>>(), 0.5))
         .collect();
     let base = &shapes[0];
     Some(VShape { name: match op {
@@ -616,6 +616,153 @@ pub fn combine(shapes: &[VShape], op: BoolOp) -> Option<VShape> {
         BoolOp::Exclude => "Shape with holes",
     }
     .to_string(), paths, fill_rule: FillRule::NonZero, ..base.clone() })
+}
+
+// --- Curve fitting: dense outlines back into a few smooth curves ----------------------------
+
+/// Bézier basis weights.
+fn bern(u: f32) -> [f32; 4] {
+    let v = 1.0 - u;
+    [v * v * v, 3.0 * u * v * v, 3.0 * u * u * v, u * u * u]
+}
+
+fn chord_params(pts: &[Pt]) -> Vec<f32> {
+    let mut u = vec![0.0];
+    for i in 1..pts.len() {
+        u.push(u[i - 1] + dist(pts[i - 1], pts[i]));
+    }
+    let total = *u.last().unwrap_or(&1.0);
+    if total > 0.0 {
+        u.iter_mut().for_each(|x| *x /= total);
+    }
+    u
+}
+
+/// Least-squares cubic through `pts` with the given end tangents (t1 forward at the start,
+/// t2 backward at the end).
+fn fit_one(pts: &[Pt], u: &[f32], t1: Pt, t2: Pt) -> [Pt; 4] {
+    let (p0, p3) = (pts[0], pts[pts.len() - 1]);
+    let (mut c00, mut c01, mut c11, mut x0, mut x1) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for (p, &t) in pts.iter().zip(u) {
+        let b = bern(t);
+        let a1 = mul(t1, b[1]);
+        let a2 = mul(t2, b[2]);
+        c00 += dot(a1, a1);
+        c01 += dot(a1, a2);
+        c11 += dot(a2, a2);
+        let tmp = sub(*p, add(mul(p0, b[0] + b[1]), mul(p3, b[2] + b[3])));
+        x0 += dot(a1, tmp);
+        x1 += dot(a2, tmp);
+    }
+    let det = c00 * c11 - c01 * c01;
+    let seg = dist(p0, p3);
+    let (mut al, mut ar) = if det.abs() > 1e-9 { ((x0 * c11 - x1 * c01) / det, (c00 * x1 - c01 * x0) / det) } else { (seg / 3.0, seg / 3.0) };
+    let eps = 1e-6 * seg.max(1.0);
+    if al < eps || ar < eps || al > seg * 4.0 || ar > seg * 4.0 {
+        al = seg / 3.0;
+        ar = seg / 3.0;
+    }
+    [p0, add(p0, mul(t1, al)), add(p3, mul(t2, ar)), p3]
+}
+
+/// Worst distance of the points from the curve, and where.
+fn fit_error(pts: &[Pt], u: &[f32], c: &[Pt; 4]) -> (f32, usize) {
+    let mut worst = (0.0, pts.len() / 2);
+    for i in 1..pts.len() - 1 {
+        let d = dist(eval(c, u[i]), pts[i]);
+        if d > worst.0 {
+            worst = (d, i);
+        }
+    }
+    worst
+}
+
+/// Newton step: better curve parameters for each point.
+fn reparam(pts: &[Pt], u: &mut [f32], c: &[Pt; 4]) {
+    for (p, t) in pts.iter().zip(u.iter_mut()) {
+        let q = eval(c, *t);
+        let d1 = deriv(c, *t);
+        // second derivative
+        let v = 1.0 - *t;
+        let d2 = add(mul(add(sub(c[2], mul(c[1], 2.0)), c[0]), 6.0 * v), mul(add(sub(c[3], mul(c[2], 2.0)), c[1]), 6.0 * *t));
+        let diff = sub(q, *p);
+        let den = dot(d1, d1) + dot(diff, d2);
+        if den.abs() > 1e-12 {
+            *t = (*t - dot(diff, d1) / den).clamp(0.0, 1.0);
+        }
+    }
+}
+
+fn fit_run(pts: &[Pt], t1: Pt, t2: Pt, err: f32, depth: u32, out: &mut Vec<[Pt; 4]>) {
+    let (p0, p3) = (pts[0], pts[pts.len() - 1]);
+    // a straight run stays a straight line
+    if pts.len() <= 2 || pts.iter().all(|&p| seg_dist(p, p0, p3).0 <= err * 0.5) {
+        out.push([p0, p0, p3, p3]);
+        return;
+    }
+    let mut u = chord_params(pts);
+    let mut c = fit_one(pts, &u, t1, t2);
+    let (mut e, mut split) = fit_error(pts, &u, &c);
+    if e > err && e < err * 8.0 {
+        for _ in 0..6 {
+            reparam(pts, &mut u, &c);
+            c = fit_one(pts, &u, t1, t2);
+            (e, split) = fit_error(pts, &u, &c);
+            if e <= err {
+                break;
+            }
+        }
+    }
+    if e <= err || depth > 14 || pts.len() < 4 {
+        out.push(c);
+        return;
+    }
+    let split = split.clamp(1, pts.len() - 2);
+    let tc = unit(sub(pts[split - 1], pts[split + 1]));
+    fit_run(&pts[..=split], t1, tc, err, depth + 1, out);
+    fit_run(&pts[split..], mul(tc, -1.0), t2, err, depth + 1, out);
+}
+
+/// A closed outline (many points) as a path of few smooth curves, corners kept sharp.
+fn fit_ring(ring: &[Pt], err: f32) -> SubPath {
+    let n = ring.len();
+    if n < 4 {
+        return SubPath { nodes: ring.iter().map(|&p| Node::corner(p)).collect(), closed: true };
+    }
+    // corners: where the outline turns sharply (more than ~35°)
+    let turn = |i: usize| {
+        let (a, b, c) = (ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n]);
+        let (d1, d2) = (unit(sub(b, a)), unit(sub(c, b)));
+        dot(d1, d2) < 0.82
+    };
+    let corners: Vec<usize> = (0..n).filter(|&i| turn(i)).collect();
+    let mut curves: Vec<[Pt; 4]> = vec![];
+    if corners.is_empty() {
+        // one smooth loop, starting and ending at point 0 with the same tangent
+        let mut pts = ring.to_vec();
+        pts.push(ring[0]);
+        let tc = unit(sub(ring[1], ring[n - 1]));
+        fit_run(&pts, tc, mul(tc, -1.0), err, 0, &mut curves);
+    } else {
+        for k in 0..corners.len() {
+            let (a, b) = (corners[k], corners[(k + 1) % corners.len()]);
+            let len = if b > a { b - a } else { b + n - a };
+            let pts: Vec<Pt> = (0..=len).map(|j| ring[(a + j) % n]).collect();
+            let t1 = unit(sub(pts[1], pts[0]));
+            let t2 = unit(sub(pts[pts.len() - 2], pts[pts.len() - 1]));
+            fit_run(&pts, t1, t2, err, 0, &mut curves);
+        }
+    }
+    // curves → nodes: each node takes the incoming curve's second handle and the outgoing one's first
+    let m = curves.len();
+    let nodes = (0..m)
+        .map(|i| {
+            let prev = &curves[(i + m - 1) % m];
+            let cur = &curves[i];
+            Node { pos: cur[0], handle_in: prev[2], handle_out: cur[1] }
+        })
+        .collect();
+    SubPath { nodes, closed: true }
 }
 
 pub fn ellipse_path(c: Pt, rx: f32, ry: f32) -> SubPath {
@@ -1906,12 +2053,36 @@ mod bool_tests {
     }
 
     #[test]
+    fn refitted_outlines_stay_close_to_the_originals() {
+        // a big circle and a star, united: few nodes, and the outline still matches
+        let mut c = VShape::new("c", vec![ellipse_path((400.0, 400.0), 300.0, 300.0)]);
+        c.fill = Some([0, 0, 0, 255]);
+        let mut st = VShape::from_kind(&crate::shapes::ShapeKind::Star { points: 5, inner: 0.45 }, (500.0, 100.0), (900.0, 500.0), 0.0, Some([0, 0, 0, 255]), None);
+        st.fill = Some([0, 0, 0, 255]);
+        let r = combine(&[c.clone(), st.clone()], BoolOp::Unite).unwrap();
+        let nodes: usize = r.paths.iter().map(|p| p.nodes.len()).sum();
+        assert!(nodes <= 40, "{nodes} nodes");
+        // compare with the exact union at many points
+        let (a, b) = (area_of(&c), area_of(&st));
+        let exact = overlay(&a, &b, i_overlay::core::overlay_rule::OverlayRule::Union);
+        let ring_pts: Vec<Pt> = exact.iter().flatten().map(|p| (p[0] as f32, p[1] as f32)).collect();
+        for p in ring_pts.iter().step_by(7) {
+            let d = r.paths.iter().map(|sp| polyline_dist(&flatten_sub(sp, 0.05), *p)).fold(f32::MAX, f32::min);
+            assert!(d < 0.8, "point {p:?} is {d} px off");
+        }
+    }
+
+    #[test]
     fn subtracting_a_circle_makes_a_hole() {
         let a = square(0.0, 0.0, 40.0);
         let mut c = VShape::new("c", vec![ellipse_path((20.0, 20.0), 10.0, 10.0)]);
         c.fill = Some([0, 0, 0, 255]);
         let r = combine(&[a, c], BoolOp::Subtract).unwrap();
         assert_eq!(r.paths.len(), 2);
+        // refitted: the square keeps 4 corners, the round hole is a handful of curves
+        let counts: Vec<usize> = r.paths.iter().map(|p| p.nodes.len()).collect();
+        assert!(counts.iter().any(|&c| c == 4), "{counts:?}");
+        assert!(counts.iter().all(|&c| c <= 12), "{counts:?}");
         let want = 1600.0 - std::f32::consts::PI * 100.0;
         assert!((area(&r) - want).abs() < 6.0, "{}", area(&r));
     }
