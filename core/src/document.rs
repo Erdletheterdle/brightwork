@@ -97,6 +97,15 @@ pub fn can_be_layer(a: &Adjustment) -> bool {
 
 static NEXT_LAYER_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Where a dragged layer lands, relative to the row it's dropped on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropPlace {
+    Above,
+    Below,
+    /// Into a group, as its top layer.
+    Into,
+}
+
 #[derive(Clone, Debug)]
 pub struct Layer {
     /// Stable identity (for thumbnails and UI state); not saved.
@@ -628,6 +637,38 @@ impl Document {
         self.active = at;
     }
 
+    /// Drag and drop in the Layers panel: move layer `src` (a group with everything inside)
+    /// just above or below layer `target`, or into group `target` as its top layer.
+    pub fn move_to(&mut self, src: usize, target: usize, place: DropPlace) -> bool {
+        if src >= self.layers.len() || target >= self.layers.len() {
+            return false;
+        }
+        let sb = self.block(src);
+        if sb.contains(&target) {
+            return false; // onto itself, or into itself
+        }
+        let (src_id, tid) = (self.layers[src].id, self.layers[target].id);
+        let parent = match place {
+            DropPlace::Into if self.layers[target].is_group => Some(tid),
+            DropPlace::Into => return false,
+            _ => self.layers[target].parent,
+        };
+        let items: Vec<Layer> = self.layers.drain(sb).collect();
+        let t = self.index_of(tid).expect("target is outside the moved block");
+        let at = match place {
+            DropPlace::Above => t + 1,
+            DropPlace::Below => *self.block(t).start(),
+            DropPlace::Into => t,
+        };
+        for (k, l) in items.into_iter().enumerate() {
+            self.layers.insert(at + k, l);
+        }
+        let i = self.index_of(src_id).expect("moved layer");
+        self.layers[i].parent = parent;
+        self.active = i;
+        true
+    }
+
     /// Put the active layer (or group) into a new group.
     pub fn group_active(&mut self) {
         let b = self.block(self.active);
@@ -1014,7 +1055,7 @@ mod tests {
             let mut d = Document::new(4, 4, [0, 0, 0, 255]).unwrap();
             for step in 0..120 {
                 d.active = rnd(d.layers.len());
-                let op = rnd(11);
+                let op = rnd(14);
                 match op {
                     0 => d.new_empty_layer(),
                     1 => d.new_group(),
@@ -1039,6 +1080,16 @@ mod tests {
                         let a = d.active;
                         d.layers[a].collapsed = !d.layers[a].collapsed;
                     }
+                    11..=13 => {
+                        let (s, t) = (rnd(d.layers.len()), rnd(d.layers.len()));
+                        let place = [DropPlace::Above, DropPlace::Below, DropPlace::Into][op - 11];
+                        let n = d.layers.len();
+                        let moved = d.move_to(s, t, place);
+                        assert_eq!(d.layers.len(), n);
+                        if moved {
+                            assert!(d.layers[d.active].id != 0);
+                        }
+                    }
                     _ => {
                         let a = d.active;
                         d.layers[a].visible = !d.layers[a].visible;
@@ -1052,6 +1103,35 @@ mod tests {
                 let _ = d.composite();
             }
         }
+    }
+
+    #[test]
+    fn dragging_layers_into_and_out_of_groups() {
+        let mut d = Document::new(4, 4, [0, 0, 0, 255]).unwrap();
+        d.add_layer(Layer::filled("a", 4, 4, [0; 4]));
+        d.add_layer(Layer::filled("b", 4, 4, [0; 4]));
+        d.active = 1;
+        d.group_active(); // [bg, a, G, b]
+        let names = |d: &Document| d.layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&d), ["Background", "a", "Group 1", "b"]);
+        // b into the group
+        assert!(d.move_to(3, 2, DropPlace::Into));
+        assert_eq!(names(&d), ["Background", "a", "b", "Group 1"]);
+        assert_eq!(d.layers[2].parent, Some(d.layers[3].id));
+        assert_eq!(d.active, 2);
+        // background above b: joins the group (b is in it), as its top... below the header
+        assert!(d.move_to(0, 2, DropPlace::Above));
+        assert_eq!(names(&d), ["a", "b", "Background", "Group 1"]);
+        assert!(d.layers[..3].iter().all(|l| l.parent == Some(d.layers[3].id)));
+        // the group can't go into itself, and a layer dropped below the group goes under all of it
+        assert!(!d.move_to(3, 1, DropPlace::Above));
+        d.add_layer(Layer::filled("c", 4, 4, [0; 4]));
+        let c = d.active;
+        let g = d.layers.iter().position(|l| l.is_group).unwrap();
+        assert!(d.move_to(c, g, DropPlace::Below));
+        assert_eq!(d.layers[0].name, "c");
+        assert_eq!(d.layers[0].parent, None);
+        d.groups_ok().unwrap();
     }
 
     #[test]

@@ -972,6 +972,10 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
     let Some(tab) = app.tabs.get_mut(app.current) else { return };
     let row_h = if touch { 48.0 } else { 26.0 };
     let mut action: Option<Box<dyn FnOnce(&mut Tab)>> = None;
+    // drag to reorder: the row being dragged (by its handle), and every row's place on screen
+    let drag_id = egui::Id::new("layer-drag");
+    let dragging: Option<usize> = ui.data(|d| d.get_temp(drag_id));
+    let mut rows: Vec<(usize, egui::Rect, bool)> = vec![];
     for i in (0..tab.doc.layers.len()).rev() {
         if tab.doc.folded_away(i) {
             continue;
@@ -983,7 +987,7 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
         let (visible, locked, name, has_mask, is_adj, clip, fx) = (layer.visible, layer.locked, layer.name.clone(), layer.mask.is_some(), layer.is_adjustment(), layer.clip, layer.has_effects());
         let is_vec = layer.vector.is_some();
         let is_text = layer.text.is_some();
-        ui.horizontal(|ui| {
+        let row = ui.horizontal(|ui| {
             ui.set_min_height(row_h);
             if ui.add(egui::Button::new(if visible { "👁" } else { "–" }).min_size(vec2(row_h, row_h)).selected(visible)).on_hover_text("Show or hide").clicked() {
                 action = Some(Box::new(move |t: &mut Tab| {
@@ -1020,7 +1024,8 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
             let name = if is_group { format!("▤ {name}") } else { name };
             let label = format!("{}{}{name}{}", if clip { "↳ " } else { "" }, if is_adj { "◐ " } else if is_vec { "◇ " } else if is_text { "T  " } else { "" }, if has_mask && !is_adj { "  ▣" } else { "" }) + if fx { "  fx" } else { "" };
             let label = if is_group { RichText::new(label).strong() } else { RichText::new(label) };
-            let resp = ui.add(egui::Button::selectable(active, label).right_text("").min_size(vec2(ui.available_width(), row_h)));
+            let grip_w = if touch { 34.0 } else { 18.0 };
+            let resp = ui.add(egui::Button::selectable(active, label).right_text("").min_size(vec2((ui.available_width() - grip_w - ui.spacing().item_spacing.x).max(40.0), row_h)));
             if resp.clicked() {
                 tab.doc.active = i;
             }
@@ -1028,7 +1033,58 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
                 tab.doc.active = i;
                 app.dialog = Some(Dialog::RenameLayer(tab.doc.layers[i].name.clone()));
             }
+            // drag handle (dots): drag the layer up or down, into or out of a group
+            let (gr, grip) = ui.allocate_exact_size(vec2(grip_w, row_h), Sense::drag());
+            let col = if grip.hovered() || dragging == Some(i) { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() };
+            for dy in [-1.0, 0.0, 1.0] {
+                for dx in [-1.0, 1.0] {
+                    ui.painter().circle_filled(gr.center() + vec2(dx * 3.5, dy * 6.0), 1.8, col);
+                }
+            }
+            if grip.on_hover_text("Drag to move the layer (onto a group to put it inside)").drag_started() {
+                ui.data_mut(|d| d.insert_temp(drag_id, i));
+            }
         });
+        rows.push((i, row.response.rect, is_group));
+    }
+    if let Some(src) = dragging.filter(|&s| s < tab.doc.layers.len()) {
+        use brightwork_core::document::DropPlace;
+        let pointer = ui.ctx().pointer_latest_pos();
+        // the row under the pointer, and which part of it: top edge, bottom edge, or (a group's) middle
+        let target = pointer.and_then(|p| {
+            rows.iter().find(|(_, r, _)| p.y >= r.top() && p.y < r.bottom()).map(|&(i, r, group)| {
+                let f = (p.y - r.top()) / r.height();
+                let place = if group && (0.3..0.7).contains(&f) { DropPlace::Into } else if f < 0.5 { DropPlace::Above } else { DropPlace::Below };
+                (i, r, place)
+            })
+        });
+        let accent = ui.visuals().selection.stroke.color;
+        if let Some((t, r, place)) = target.filter(|&(t, _, _)| !tab.doc.block(src).contains(&t)) {
+            let p = ui.painter();
+            match place {
+                DropPlace::Into => {
+                    p.rect_stroke(r.shrink(1.0), 4.0, egui::Stroke::new(2.0, accent), egui::StrokeKind::Inside);
+                }
+                DropPlace::Above => {
+                    p.hline(r.x_range(), r.top(), egui::Stroke::new(3.0, accent));
+                }
+                DropPlace::Below => {
+                    p.hline(r.x_range(), r.bottom(), egui::Stroke::new(3.0, accent));
+                }
+            }
+            if ui.input(|i| i.pointer.any_released()) {
+                action = Some(Box::new(move |tb: &mut Tab| {
+                    let before = tb.doc.clone();
+                    if tb.doc.move_to(src, t, place) {
+                        tb.commit("Move layer", before);
+                    }
+                }));
+            }
+        }
+        ui.ctx().request_repaint();
+        if !ui.input(|i| i.pointer.any_down()) {
+            ui.data_mut(|d| d.remove::<usize>(drag_id));
+        }
     }
     if let Some(a) = action {
         a(tab);

@@ -22,6 +22,8 @@ run text-cancel-restores     "$T;click=300,420;type=Hello world;click=741,407;wa
 run group-ctrl-g-and-move    "vcircle;vstar;key=ctrl+g;$MOVE;drag=600,420,800,420"
 run group-folded-layer-menu  "vcircle;vstar;key=ctrl+g;click=1100,104;$LAYER"
 run shapes-overlap-via-menu  "vcircle;vstar;$LAYER;click=230,312;wait=10;move=400,312;move=440,340;click=486,386"
+run drag-layer-into-group    "vcircle;vstar;layer;key=ctrl+g;drag=1260,197,1200,104"
+run drag-layer-out-to-bottom "vcircle;vstar;layer;key=ctrl+g;drag=1260,197,1200,104;drag=1260,135,1200,236"
 run brush-on-shape-warns     "vcircle;vstar;click=600,400"
 run brush-on-shape-undo      "vcircle;vstar;click=600,400;key=ctrl+z"
 rm -rf "$home"
