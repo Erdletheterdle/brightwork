@@ -98,7 +98,8 @@ impl Dialog {
 
 impl App {
     /// Text tool tap: edit the text layer under the finger, or start new text there.
-    pub fn text_at(&mut self, x: f32, y: f32) {
+    pub fn text_at(&mut self, hit: eframe::egui::Vec2, place: eframe::egui::Vec2) {
+        let (x, y) = (hit.x, hit.y);
         let Some(t) = self.tabs.get_mut(self.current) else { return };
         let hit = (0..t.doc.layers.len()).rev().find(|&i| {
             let l = &t.doc.layers[i];
@@ -127,7 +128,7 @@ impl App {
             Some((n, p)) => (Some(p.clone()), n.clone()),
             None => (None, "Built-in (Ubuntu Light)".to_string()),
         };
-        let data = brightwork_core::text::TextLayer { text: String::new(), font, font_name, style, x, y };
+        let data = brightwork_core::text::TextLayer { text: String::new(), font, font_name, style, x: place.x, y: place.y };
         let t = &mut self.tabs[self.current];
         let (w, h) = (t.doc.width, t.doc.height);
         t.doc.add_layer(Layer::text("Text", data.clone(), w, h));
@@ -140,14 +141,22 @@ impl App {
     pub fn edit_text_layer(&mut self) {
         let Some(t) = self.tab() else { return };
         let Some(tx) = &t.doc.active_layer().text else { return };
-        let (x, y) = (tx.x + 1.0, tx.y + 1.0);
-        self.text_at(x, y);
+        let at = eframe::egui::vec2(tx.x + 1.0, tx.y + 1.0);
+        self.text_at(at, at);
+    }
+
+    /// The active layer (a group: with everything inside) can't be moved or turned as a whole. Says why.
+    pub fn block_locked(&mut self) -> bool {
+        let locked = self.tab().is_some_and(|t| t.doc.block_locked(t.doc.active));
+        if locked {
+            self.error("A locked layer can't move. Unlock it in the Layers panel.");
+        }
+        locked
     }
 
     /// Line the active layer or group up with the canvas or selection.
     pub fn align(&mut self, to: brightwork_core::transform::AlignTo) {
-        if self.tab().is_some_and(|t| t.doc.block(t.doc.active).any(|i| t.doc.layers[i].locked) || t.doc.locked_at(t.doc.active)) {
-            self.error("A locked layer can't move. Unlock it in the Layers panel.");
+        if self.block_locked() {
             return;
         }
         self.edit(to.name(), |d| Ok(brightwork_core::transform::align_layer(d, to)));
@@ -155,6 +164,16 @@ impl App {
 
     /// Space out the layers in the active group.
     pub fn distribute(&mut self, across: bool) {
+        // the whole group moves layers around, so any lock in it refuses
+        let group_locked = self.tab().is_some_and(|t| {
+            let a = t.doc.active;
+            let g = if t.doc.layers[a].is_group { Some(a) } else { t.doc.layers[a].parent.and_then(|id| t.doc.layers.iter().position(|l| l.id == id)) };
+            g.is_some_and(|g| t.doc.block_locked(g))
+        });
+        if group_locked {
+            self.error("A layer in this group is locked. Unlock it in the Layers panel to space them out.");
+            return;
+        }
         self.edit("Space out", |d| brightwork_core::transform::distribute(d, across));
     }
 

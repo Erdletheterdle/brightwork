@@ -541,6 +541,11 @@ impl Document {
         false
     }
 
+    /// Can't move or change layer `i` as a whole: it, a group around it, or (for a group) any layer inside is locked.
+    pub fn block_locked(&self, i: usize) -> bool {
+        self.locked_at(i) || self.block(i).any(|j| self.layers[j].locked)
+    }
+
     /// Every layer's group exists, is a group, and the layer sits inside that group's block
     /// (directly below the header, among its other layers). All group operations rely on this.
     pub fn groups_ok(&self) -> Result<(), String> {

@@ -209,8 +209,14 @@ fn to_svg(doc: &Document) -> Result<String, IoError> {
     }
     let mut svg = crate::vector::to_svg(&shapes, doc.width, doc.height);
     if let Some(c) = cut {
+        // everything up to the cut, flattened: layers above it are hidden, but group headers stay,
+        // so group opacity and visibility still apply to what's below
         let mut below = doc.clone();
-        below.layers.truncate(c + 1);
+        for l in below.layers.iter_mut().skip(c + 1) {
+            if !l.is_group {
+                l.visible = false;
+            }
+        }
         let img = below.composite();
         let mut png = Vec::new();
         image::ImageEncoder::write_image(image::codecs::png::PngEncoder::new(&mut png), img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgba8)
@@ -486,6 +492,46 @@ mod tests {
         assert_eq!(back.layers[1].parent, Some(back.layers[2].id));
         assert_eq!(back.layers[0].parent, None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn svg_export_picture_keeps_group_opacity() {
+        use crate::vector::{VShape, VectorLayer};
+        let mut doc = Document::new(10, 10, [0, 0, 0, 0]).unwrap();
+        doc.layers[0] = Layer::filled("red", 10, 10, [255, 0, 0, 255]);
+        let mut a = VShape::from_polygon(&[(1.0, 1.0), (4.0, 1.0), (4.0, 4.0)], true);
+        a.fill = Some([0, 0, 255, 255]);
+        doc.add_layer(Layer::vector("shape", VectorLayer { shapes: vec![a] }, 10, 10));
+        doc.active = 0;
+        doc.group_active(); // [red, G, shape]: red is in a group above the cut
+        let g = doc.layers.iter().position(|l| l.is_group).unwrap();
+        doc.layers[g].opacity = 0.5;
+        let svg = to_svg(&doc).unwrap();
+        let b64 = svg.split("base64,").nth(1).unwrap().split('"').next().unwrap();
+        let png = unbase64(b64);
+        let img = image::load_from_memory(&png).unwrap().into_rgba8();
+        let a = img.get_pixel(8, 8).0[3];
+        assert!((120..=135).contains(&a), "group opacity lost in the picture: alpha {a}");
+    }
+
+    fn unbase64(s: &str) -> Vec<u8> {
+        let val = |c: u8| match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            _ => 63,
+        };
+        let bytes: Vec<u8> = s.bytes().filter(|&c| c != b'=').collect();
+        let mut out = vec![];
+        for ch in bytes.chunks(4) {
+            let v: Vec<u32> = ch.iter().map(|&c| val(c) as u32).collect();
+            let n = v.iter().enumerate().fold(0u32, |acc, (i, x)| acc | (x << (18 - 6 * i)));
+            for k in 0..ch.len() - 1 {
+                out.push((n >> (16 - 8 * k)) as u8);
+            }
+        }
+        out
     }
 
     #[test]

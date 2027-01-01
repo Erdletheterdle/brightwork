@@ -446,7 +446,7 @@ fn layer_menu(app: &mut App, ui: &mut egui::Ui) {
     ui.separator();
     for (label, t) in [("Flip layer horizontally", transform::Turn::FlipH), ("Flip layer vertically", transform::Turn::FlipV), ("Rotate layer 180°", transform::Turn::Half)] {
         // a group turns everything inside it
-        if ui.button(label).clicked() && !(if is_group { app.lock_only() } else { app.layer_locked() }) {
+        if ui.button(label).clicked() && !(if is_group { app.block_locked() } else { app.layer_locked() }) {
             app.edit(label, |d| {
                 transform::turn_layer(d, t);
                 Ok(true)
@@ -541,7 +541,7 @@ fn align_icon(ui: &mut egui::Ui, to: transform::AlignTo, side: f32) -> egui::Res
 }
 
 fn align_buttons(app: &mut App, ui: &mut egui::Ui) {
-    let side = if app.touch_mode { 44.0 } else { 26.0 };
+    let side = if app.compact { 40.0 } else if app.touch_mode { 44.0 } else { 26.0 };
     for to in transform::AlignTo::ALL {
         if align_icon(ui, to, side).on_hover_text(to.name()).clicked() {
             app.align(to);
@@ -632,7 +632,10 @@ fn tool_options(app: &mut App, ui: &mut egui::Ui) {
         crate::freetransform::options(app, ui);
         return;
     }
-    ui.label(RichText::new(app.tool.name()).strong());
+    // (on a phone the Move row needs the room for its buttons; the tool grid shows which tool it is)
+    if !(app.compact && app.tool == Tool::Move) {
+        ui.label(RichText::new(app.tool.name()).strong());
+    }
     if app.tool == Tool::Pen {
         crate::pen::options(app, ui);
         return;
@@ -800,9 +803,12 @@ fn tool_options(app: &mut App, ui: &mut egui::Ui) {
             ui.label("Tap the picture where the text should go.");
         }
         Tool::Move => {
-            ui.label("Drag to move the active layer.");
-            ui.separator();
-            ui.label("Line up with the canvas (or selection):");
+            // (on a phone the row only has room for the buttons)
+            if !app.compact {
+                ui.label("Drag to move the active layer.");
+                ui.separator();
+                ui.label("Line up with the canvas (or selection):");
+            }
             align_buttons(app, ui);
         }
         Tool::Pen => {}
@@ -1067,7 +1073,7 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
     // drag to reorder: the row being dragged (by its handle), and every row's place on screen
     let drag_id = egui::Id::new("layer-drag");
     let dragging: Option<usize> = ui.data(|d| d.get_temp(drag_id));
-    let mut rows: Vec<(usize, egui::Rect, bool)> = vec![];
+    let mut rows: Vec<(usize, egui::Rect, bool, bool)> = vec![];
     for i in (0..tab.doc.layers.len()).rev() {
         if tab.doc.folded_away(i) {
             continue;
@@ -1137,16 +1143,17 @@ fn layers(app: &mut App, ui: &mut egui::Ui) {
                 ui.data_mut(|d| d.insert_temp(drag_id, i));
             }
         });
-        rows.push((i, row.response.rect, is_group));
+        rows.push((i, row.response.rect, is_group, collapsed));
     }
     if let Some(src) = dragging.filter(|&s| s < tab.doc.layers.len()) {
         use brightwork_core::document::DropPlace;
         let pointer = ui.ctx().pointer_latest_pos();
         // the row under the pointer, and which part of it: top edge, bottom edge, or (a group's) middle
         let target = pointer.and_then(|p| {
-            rows.iter().find(|(_, r, _)| p.y >= r.top() && p.y < r.bottom()).map(|&(i, r, group)| {
+            rows.iter().find(|(_, r, _, _)| p.y >= r.top() && p.y < r.bottom()).map(|&(i, r, group, folded)| {
                 let f = (p.y - r.top()) / r.height();
-                let place = if group && (0.3..0.7).contains(&f) { DropPlace::Into } else if f < 0.5 { DropPlace::Above } else { DropPlace::Below };
+                // the lower edge of an open group's row is its inside (that's where its layers show)
+                let place = if group && (f >= 0.3 && (f < 0.7 || !folded)) { DropPlace::Into } else if f < 0.5 { DropPlace::Above } else { DropPlace::Below };
                 (i, r, place)
             })
         });

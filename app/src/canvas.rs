@@ -181,7 +181,7 @@ pub fn snap_point(tab: &Tab, settings: &crate::tools::Settings, p: Vec2, touch: 
 }
 
 /// A whole-pixel move of a layer covering `b`, adjusted so an edge or its centre lands on a snap line.
-fn snap_move(tab: &Tab, settings: &crate::tools::Settings, b: Rect, raw: Vec2, touch: bool) -> (i64, i64) {
+pub fn snap_move(tab: &Tab, settings: &crate::tools::Settings, b: Rect, raw: Vec2, touch: bool) -> (i64, i64) {
     let tol = snap_tolerance(&tab.view, touch);
     let grid = settings.show_grid.then_some(settings.grid_size.max(1.0));
     let axis = |lo: f32, len: f32, d: f32, vertical: bool| -> i64 {
@@ -528,6 +528,8 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
     let Some(pos) = response.interact_pointer_pos().or(response.hover_pos()) else { return };
     let idx = app.current;
     let mut p = app.tabs[idx].view.to_canvas(pos);
+    // (tools that pick something up look under the real pointer; only what they place snaps)
+    let raw = p;
     if app.settings.snap && matches!(tool, Tool::RectSelect | Tool::EllipseSelect | Tool::Crop | Tool::Shape | Tool::Gradient | Tool::Text | Tool::Pen) {
         p = snap_point(&app.tabs[idx], &app.settings, p, app.touch_mode);
     }
@@ -827,8 +829,7 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
                     return;
                 }
                 tab.move_bounds = snap.then(|| brightwork_core::transform::shown_bounds(&tab.doc, tab.doc.active)).flatten();
-                let b = tab.doc.block(tab.doc.active);
-                if tab.doc.locked_at(tab.doc.active) || b.clone().any(|i| tab.doc.layers[i].locked) {
+                if tab.doc.block_locked(tab.doc.active) {
                     app.layer_locked();
                     return;
                 }
@@ -876,10 +877,10 @@ fn tool_input(app: &mut App, ctx: &egui::Context, response: &egui::Response, pre
             }
         }
         Tool::Crop => crop_input(app, ctx, response, p),
-        Tool::Pen => crate::pen::input(app, ctx, response, p),
+        Tool::Pen => crate::pen::input(app, ctx, response, p, raw),
         Tool::Text => {
             if response.clicked() {
-                app.text_at(p.x, p.y);
+                app.text_at(raw, p);
             }
         }
         Tool::Hand => {}

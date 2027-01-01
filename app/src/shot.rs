@@ -206,7 +206,7 @@ impl App {
                     "text" => {
                         let (w, h) = self.tabs.get(self.current).map_or((0.0, 0.0), |t| (t.doc.width as f32, t.doc.height as f32));
                         self.settings.text.size = h / 8.0;
-                        self.text_at(w * 0.12, h * 0.4);
+                        self.text_at(egui::vec2(w * 0.12, h * 0.4), egui::vec2(w * 0.12, h * 0.4));
                         if let Some(crate::dialogs::Dialog::Text { data, .. }) = &mut self.dialog {
                             data.text = "Brightwork\nedit me".into();
                             data.style.color = [255, 255, 255, 255];

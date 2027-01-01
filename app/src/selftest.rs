@@ -268,6 +268,14 @@ fn checks(dir: &Path) -> Vec<(&'static str, Box<dyn FnOnce() -> Check>)> {
                 settings.grid_size = 50.0;
                 let p = crate::canvas::snap_point(&tab, &settings, eframe::egui::vec2(53.0, 198.0), false);
                 ensure(p == eframe::egui::vec2(50.0, 200.0), &format!("didn't snap to the grid: {p:?}"))?;
+                settings.show_grid = false;
+                // a layer covering x 100..140 (away from other lines up and down) dragged 17 px right:
+                // its left edge lands on the guide at 120
+                let mv = crate::canvas::snap_move(&tab, &settings, brightwork_core::Rect::new(100, 200, 40, 40), eframe::egui::vec2(17.0, 0.0), false);
+                ensure(mv == (20, 0), &format!("a moved layer didn't snap its edge: {mv:?}"))?;
+                // and its centre (70 → 75) onto the horizontal guide
+                let mv = crate::canvas::snap_move(&tab, &settings, brightwork_core::Rect::new(100, 50, 40, 40), eframe::egui::vec2(0.0, 3.0), false);
+                ensure(mv == (0, 5), &format!("a moved layer didn't snap its centre: {mv:?}"))?;
                 // saved with the project, and carried through a crop
                 let f = dir.join("selftest-guides.bwork");
                 io::save_project(&tab.doc, &f).map_err(|e| e.to_string())?;

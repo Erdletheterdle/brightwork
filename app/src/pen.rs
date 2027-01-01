@@ -148,7 +148,9 @@ pub fn finish(app: &mut App) {
     tab.pen.shape = Some((work.layer_id, work.shape));
 }
 
-pub fn input(app: &mut App, ctx: &egui::Context, response: &egui::Response, p: Vec2) {
+/// `p` is the (possibly snapped) pointer for placing and dragging; `raw` is where it really is,
+/// for finding points and shapes under it.
+pub fn input(app: &mut App, ctx: &egui::Context, response: &egui::Response, p: Vec2, raw: Vec2) {
     let mode = app.settings.pen_mode;
     let (pressed, released, down) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.primary_down()));
     let press_here = pressed && response.contains_pointer();
@@ -159,7 +161,7 @@ pub fn input(app: &mut App, ctx: &egui::Context, response: &egui::Response, p: V
     }
     match mode {
         PenMode::Draw => draw_input(app, response, p, press_here, released, down, now),
-        PenMode::Edit => edit_input(app, response, p, press_here, released, down, now),
+        PenMode::Edit => edit_input(app, response, p, raw, press_here, released, down, now),
     }
 }
 
@@ -247,7 +249,8 @@ fn draw_input(app: &mut App, _response: &egui::Response, p: Vec2, press: bool, r
     }
 }
 
-fn edit_input(app: &mut App, response: &egui::Response, p: Vec2, press: bool, released: bool, down: bool, now: f64) {
+#[allow(clippy::too_many_arguments)]
+fn edit_input(app: &mut App, response: &egui::Response, p: Vec2, raw: Vec2, press: bool, released: bool, down: bool, now: f64) {
     let idx = app.current;
     let tab = &mut app.tabs[idx];
     let tol = screen_tol(tab, 14.0);
@@ -257,7 +260,7 @@ fn edit_input(app: &mut App, response: &egui::Response, p: Vec2, press: bool, re
             let before = tab.doc.clone();
             let mut did = None;
             if let Some(shape) = shape_mut(tab, id, si) {
-                if let Some(hit) = vector::hit_node(shape, t(p), tol) {
+                if let Some(hit) = vector::hit_node(shape, t(raw), tol) {
                     // corner <-> smooth
                     let n = &mut shape.paths[hit.path].nodes[hit.node];
                     *n = if n.is_corner() {
@@ -267,7 +270,7 @@ fn edit_input(app: &mut App, response: &egui::Response, p: Vec2, press: bool, re
                         Node::corner(n.pos)
                     };
                     did = Some(("Change point", Some((hit.path, hit.node))));
-                } else if let Some((path, seg, tt)) = vector::nearest_segment(shape, t(p), tol) {
+                } else if let Some((path, seg, tt)) = vector::nearest_segment(shape, t(raw), tol) {
                     vector::insert_node(shape, path, seg, tt);
                     did = Some(("Add point", Some((path, seg + 1))));
                 }
@@ -287,7 +290,7 @@ fn edit_input(app: &mut App, response: &egui::Response, p: Vec2, press: bool, re
         let before = tab.doc.clone();
         // 1. a point or handle of the selected shape
         if let Some((id, si)) = tab.pen.shape {
-            if let Some(hit) = shape_ref(tab, id, si).and_then(|s| vector::hit_node(s, t(p), tol)) {
+            if let Some(hit) = shape_ref(tab, id, si).and_then(|s| vector::hit_node(s, t(raw), tol)) {
                 tab.pen.node = Some((hit.path, hit.node));
                 tab.interaction = Interaction::Pen(Box::new(PenWork { layer_id: id, shape: si, drawing: false, drag: Some(Drag::Node { hit, last: p }), before, changed: false, last_render: 0.0 }));
                 return;
@@ -302,7 +305,7 @@ fn edit_input(app: &mut App, response: &egui::Response, p: Vec2, press: bool, re
                 continue;
             }
             let Some(vl) = &l.vector else { continue };
-            if let Some(si) = vector::hit_shape(vl, t(p), tol) {
+            if let Some(si) = vector::hit_shape(vl, t(raw), tol) {
                 let id = l.id;
                 tab.doc.active = i;
                 tab.pen = PenSelection { shape: Some((id, si)), node: None };
